@@ -3391,9 +3391,9 @@ def test_access_application_catalog_email_uses_operations_review_route(
         customer_acknowledgement = session.query(CommunicationNotification).filter_by(
             template_id="email.catalog.organization_application_submitted",
         ).one()
-        assert "requested role: owner" in customer_acknowledgement.message.lower()
-        assert "does not activate a workspace" in customer_acknowledgement.message.lower()
-        assert "under review by pesaguard" in customer_acknowledgement.message.lower()
+        assert customer_acknowledgement.metadata_json["subject"] == "We received your PesaGuard access request"
+        assert "We'll review your request and email you" in customer_acknowledgement.message
+        assert "Requested role" not in customer_acknowledgement.message
         assert "Requested role: owner" in notification.message
         assert "Job title: Finance manager" in notification.message
         assert "Applicant's reason for requesting access" in notification.message
@@ -3536,13 +3536,11 @@ def test_access_application_requires_acknowledgements_and_persists_organization_
             correlation_id=record.id,
         ).one()
         assert "Hi Amina," in acknowledgement.message
-        assert "application to set up Example SACCO on PesaGuard" in acknowledgement.message
         assert f"Request reference: {record.reference_number}" in acknowledgement.message
-        assert "requested role: owner" in acknowledgement.message.lower()
-        assert "Status: Under review" in acknowledgement.message
-        assert "What happens next?" in acknowledgement.message
-        assert "does not activate a workspace" in acknowledgement.message
-        assert "https://www.pesaguard.co.ke" in acknowledgement.message
+        assert "We'll review your request and email you" in acknowledgement.message
+        assert "Requested role" not in acknowledgement.message
+        assert "Submission date" not in acknowledgement.message
+        assert "Track application:" in acknowledgement.message
 
 
 def test_unified_organization_request_scans_stores_and_requires_certificate_review(
@@ -3636,9 +3634,10 @@ def test_unified_organization_request_scans_stores_and_requires_certificate_revi
             template_id="email.catalog.new_organization_submission",
             correlation_id=item.id,
         ).one()
-        for notification in (applicant_email, admin_email):
-            assert "Registration certificate received; pending verification." in notification.message
-            assert "Not submitted at access-application intake." not in notification.message
+        assert "Registration certificate received; pending verification." in admin_email.message
+        assert "Not submitted at access-application intake." not in admin_email.message
+        assert "Registration certificate" not in applicant_email.message
+        assert f"Request reference: {item.reference_number}" in applicant_email.message
         assert "Track application:" in applicant_email.message
         digest = hashlib.sha256(certificate_bytes).hexdigest()
         assert details["certificate_sha256"] == digest

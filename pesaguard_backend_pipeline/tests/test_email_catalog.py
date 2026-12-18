@@ -468,6 +468,50 @@ def test_completed_onboarding_email_uses_application_portal_receipt_copy():
     assert "Next step" not in rendered.text
 
 
+def test_public_access_receipt_has_one_tracking_cta_and_no_application_summary(monkeypatch):
+    from communications.email_catalog import render_catalog_email
+
+    monkeypatch.delenv("NEXT_PUBLIC_SITE_URL", raising=False)
+    monkeypatch.delenv("PESAGUARD_PUBLIC_SITE_URL", raising=False)
+    reference = "PG-ASSIST-2026-ABCDEF1234"
+    tracking_url = (
+        "https://www.pesaguard.co.ke/assisted-onboarding/track"
+        f"?reference={reference}#token={'a' * 64}"
+    )
+    details, variables = _catalog_render_inputs("organization_application_submitted")
+    details.update(
+        request_type="Access application",
+        request_reference=reference,
+        requested_role="Owner",
+        access_request_reason="Private application details",
+        m_pesa_configuration_status="Not configured",
+    )
+    rendered = render_catalog_email(
+        "organization_application_submitted",
+        event_reference="evt_public_receipt",
+        action_url=tracking_url,
+        details=details,
+        template_variables=variables,
+        recipient_name="Amina Test",
+        recipient_email="amina@example.test",
+    )
+
+    assert rendered.subject == "We received your PesaGuard access request"
+    assert "Access request received" in rendered.html
+    assert rendered.html.count('data-pesaguard-email-cta="1"') == 1
+    assert rendered.html.count(f'href="{tracking_url}"') == 1
+    assert ">Track application</a>" in rendered.html
+    assert f"Track application: {tracking_url}" in rendered.text
+    for content in (rendered.text, rendered.html):
+        assert content.count("Hi Amina,") == 1
+        assert content.count(f"Request reference: {reference}") == 1
+        assert "email you if we need more information or once" in content
+        assert "Requested role" not in content
+        assert "Private application details" not in content
+        assert "M-Pesa integration" not in content
+        assert "evt_public_receipt" not in content
+
+
 @pytest.mark.parametrize(
     "key",
     ("assisted_onboarding_confirmation", "organization_application_submitted"),

@@ -716,12 +716,18 @@ def render_catalog_email(
     ) and urlsplit(trusted_action_url).path == "/forgot-password"
     if admin_password_changed:
         subject = "Your PesaGuard Admin password was changed"
+    is_access_request = (
+        key == "organization_application_submitted"
+        and not onboarding_submission_confirmation
+        and str(details.get("request_type", "")).strip().casefold() == "access application"
+    )
+    if is_access_request:
+        subject = "We received your PesaGuard access request"
     if test_mode:
         subject = f"[TEST] {subject}"
     cta_label = (
         "Track application"
-        if key == "organization_application_submitted"
-        and str(details.get("request_type", "")).strip().casefold() == "access application"
+        if is_access_request
         else "Open Admin recovery" if admin_password_changed
         else spec.cta
     )
@@ -781,9 +787,12 @@ def render_catalog_email(
         subject=subject,
         text=rendered_text,
         html=render_email_catalog_document(
-                preheader=f"{template.title}. {template.audience}.",
+                preheader=(
+                    "Track your request while we review it."
+                    if is_access_request else f"{template.title}. {template.audience}."
+                ),
                 template_key=key,
-                title=template.title,
+                title="Access request received" if is_access_request else template.title,
                 subject_label=f"{spec.number:02d} · {subject}",
                 category_label=template.category.replace("_", " ").title(),
                 recipient_name=name,

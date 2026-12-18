@@ -1401,6 +1401,34 @@ def _compact_fields(
     ]
 
 
+def _access_request_receipt(
+    template_key: str,
+    fields: Sequence[tuple[str, str]],
+    recipient_name: str,
+    event_reference: str | None,
+    *,
+    onboarding_submission_confirmation: bool,
+) -> tuple[str, str, str] | None:
+    if (
+        onboarding_submission_confirmation
+        or template_key != "organization_application_submitted"
+        or not any(
+            _label_matches(label, "request type") and value.casefold() == "access application"
+            for label, value in fields
+        )
+    ):
+        return None
+
+    values = dict(fields)
+    name = recipient_name.split()
+    reference = values.get("Request reference") or values.get("Application reference") or event_reference
+    return (
+        f"Hi {name[0] if name else 'there'},",
+        f"Request reference: {reference}" if reference else "",
+        "We'll review your request and email you if we need more information or once we've made a decision.",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Plain-text rendering
 # ---------------------------------------------------------------------------
@@ -1420,9 +1448,9 @@ def _render_plain_content(
 ) -> str:
     spec = _design_spec(template_key)
     clean_fields = _compact_fields(fields)
-    is_access_request = template_key == "organization_application_submitted" and any(
-        _label_matches(label, "request type") and value.strip().casefold() == "access application"
-        for label, value in clean_fields
+    access_receipt = _access_request_receipt(
+        template_key, clean_fields, recipient_name, event_reference,
+        onboarding_submission_confirmation=onboarding_submission_confirmation,
     )
 
     output = [subject, ""]
@@ -1434,17 +1462,21 @@ def _render_plain_content(
             "",
         ))
 
+    if access_receipt:
+        greeting, reference, next_step = access_receipt
+        output.extend((greeting, ""))
+        if reference:
+            output.extend((reference, ""))
+        output.extend((next_step, "", f"{cta_label}: {action_url}", "", "PesaGuard Team"))
+        return "\n".join(output)
+
     output.extend((
-        f"Hi {(recipient_name or 'there').strip().split(' ', 1)[0]},"
-        if is_access_request
-        else "Hello Super Admin,"
+        "Hello Super Admin,"
         if template_key == "new_organization_submission"
         else f"Hello {recipient_name or 'there'},",
         "",
         (
-            f"We've received your application to set up {dict(clean_fields).get('Organization name', 'your organization')} on PesaGuard."
-            if is_access_request
-            else "Your organization’s onboarding has been successfully completed, "
+            "Your organization’s onboarding has been successfully completed, "
             "and your application has been submitted to PesaGuard."
             if onboarding_submission_confirmation
             else spec.lead
@@ -1452,33 +1484,7 @@ def _render_plain_content(
         "",
     ))
 
-    if is_access_request:
-        first_name = (recipient_name or "there").strip().split(" ", 1)[0]
-        fields_by_label = {label: value for label, value in clean_fields}
-        certificate_note = fields_by_label.get("Document submission status", "")
-        if not certificate_note.startswith("Registration certificate received;"):
-            certificate_note = ""
-        output.extend((
-            "Your organization application has been successfully submitted and is under review by PesaGuard.",
-            "", "Request details",
-            f"Request reference: {fields_by_label.get('Request reference', fields_by_label.get('Application reference', event_reference or ''))}",
-            f"Organization: {fields_by_label.get('Organization name', '')}",
-            f"Requested role: {fields_by_label.get('Requested role', 'Owner')}",
-            f"Submission date: {fields_by_label.get('Submission date', fields_by_label.get('Submission Date', ''))}",
-            "Status: Under review", "", "What happens next?",
-            "PesaGuard's onboarding team will review your organization details. "
-            f"{certificate_note + ' ' if certificate_note else ''}"
-            "You will receive an email when a decision is made or if additional information is required.",
-            "", "Submitting an application does not activate a workspace. Access will be available after approval and completion of the owner invitation process.",
-            "", "You can use your request reference when contacting PesaGuard support about this submission.",
-            "", f"{cta_label}: {action_url}",
-            "", "Regards,", "PesaGuard Team", "https://www.pesaguard.co.ke",
-            "Need help? support@pesaguard.co.ke", "",
-        ))
     field_groups = (
-        []
-        if is_access_request
-        else
         [("Application Details", clean_fields)]
         if onboarding_submission_confirmation
         else _field_groups(spec, clean_fields)
@@ -1497,9 +1503,7 @@ def _render_plain_content(
             "",
         ))
 
-    if is_access_request:
-        pass
-    elif onboarding_submission_confirmation:
+    if onboarding_submission_confirmation:
         output.extend((
             "Sign in to the Application Portal to see the latest decision or any information we need.",
             "",
@@ -1538,7 +1542,7 @@ def _render_plain_content(
                 f"{cta_label}: {action_url}",
             ))
 
-    if event_reference and not onboarding_submission_confirmation and not is_access_request:
+    if event_reference and not onboarding_submission_confirmation:
         output.append(f"Reference: {event_reference}")
 
     if footer_links:
@@ -1550,19 +1554,19 @@ def _render_plain_content(
             ],
         ))
 
-    if not onboarding_submission_confirmation and not is_access_request and spec.footer == "security":
+    if not onboarding_submission_confirmation and spec.footer == "security":
         output.extend((
             "",
             "PesaGuard will never ask for your password or verification "
             "code by email.",
         ))
-    elif not onboarding_submission_confirmation and not is_access_request and spec.footer == "operations":
+    elif not onboarding_submission_confirmation and spec.footer == "operations":
         output.extend((
             "",
             "Internal PesaGuard operations notice. Handle according to "
             "access policy.",
         ))
-    elif not onboarding_submission_confirmation and not is_access_request:
+    elif not onboarding_submission_confirmation:
         output.extend((
             "",
             "Need help? support@pesaguard.co.ke",
@@ -1715,6 +1719,10 @@ def _render_composition(
     onboarding_submission_confirmation: bool = False,
 ) -> str:
     clean_fields = _compact_fields(fields)
+    access_receipt = _access_request_receipt(
+        spec.key, clean_fields, recipient_name, event_reference,
+        onboarding_submission_confirmation=onboarding_submission_confirmation,
+    )
     groups = _field_groups(spec, clean_fields)
     composition = spec.composition
 
@@ -1745,30 +1753,12 @@ def _render_composition(
                 'to PesaGuard.</p>'
                 + _render_group("Application Details", clean_fields, spec.accent)
             )
-        elif spec.key == "organization_application_submitted" and any(
-            _label_matches(label, "request type") and value.strip().casefold() == "access application"
-            for label, value in clean_fields
-        ):
-            fields_by_label = {label: value for label, value in clean_fields}
-            certificate_note = fields_by_label.get("Document submission status", "")
-            if not certificate_note.startswith("Registration certificate received;"):
-                certificate_note = ""
-            first_name = (recipient_name or "there").strip().split(" ", 1)[0]
-            organization_name = fields_by_label.get("Organization name", "")
-            request_ref = fields_by_label.get("Request reference", fields_by_label.get("Application reference", event_reference or ""))
-            submission_date = fields_by_label.get("Submission date", fields_by_label.get("Submission Date", ""))
-            body = (
-                f'<p style="margin:0 0 14px;color:{_INK};">Hi {_esc(first_name)},</p>'
-                f'<p style="margin:0 0 14px;color:{_INK};">We\'ve received your application to set up <strong>{_esc(organization_name)}</strong> on PesaGuard.</p>'
-                '<p style="margin:0 0 18px;color:#40584B;line-height:1.6;">Your organization application has been successfully submitted and is under review by PesaGuard.</p>'
-                f'{_render_group("Request details", [("Request reference", request_ref), ("Organization", organization_name), ("Requested role", fields_by_label.get("Requested role", "Owner")), ("Submission date", submission_date), ("Status", "Under review")], spec.accent)}'
-                '<h3 style="color:#0B2E24;">What happens next?</h3>'
-                '<p style="color:#40584B;line-height:1.6;">PesaGuard\'s onboarding team will review your organization details. '
-                f'{_esc(certificate_note) + " " if certificate_note else ""}'
-                'You will receive an email when a decision is made or if additional information is required.</p>'
-                '<p style="color:#40584B;line-height:1.6;">Submitting an application does not activate a workspace. Access will be available after approval and completion of the owner invitation process.</p>'
-                '<p style="color:#40584B;line-height:1.6;">You can use your request reference when contacting PesaGuard support about this submission.</p>'
-                f'<p style="color:#40584B;">Regards,<br><strong>PesaGuard Team</strong><br><a href="{_esc(public_url("/"))}">www.pesaguard.co.ke</a></p>'
+        elif access_receipt:
+            greeting, request_reference, next_step = access_receipt
+            body = "".join(
+                f'<p style="margin:0 0 14px;color:{_INK};line-height:1.65;">{_esc(line)}</p>'
+                for line in (greeting, request_reference, next_step)
+                if line
             )
         else:
             reference = _find_field(
@@ -2296,6 +2286,10 @@ def _render_composition(
         if spec.key == "new_organization_submission"
         else ""
     )
+
+    if access_receipt:
+        greeting = next_panel = reference = ""
+        submission_signoff = '<p style="margin:0;color:#40584B;">PesaGuard Team</p>'
 
     return (
         f'<div data-pesaguard-email-design="{_esc(spec.design_code)}" '
