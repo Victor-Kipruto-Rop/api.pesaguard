@@ -7,6 +7,11 @@ and workflow services. The FastAPI entry point already mounts the Daraja webhook
 separate `webhook_receiver` container is disabled in this profile. The bundled Redpanda and
 observability stack are also disabled.
 
+The repository's `release.yml` workflow builds and verifies images but does not deploy.
+A GitHub push is not a VPS deployment. Record the exact image revision, run the
+migrations and Compose rollout on the VPS, and verify the public API origin before
+releasing the frontends.
+
 1. Install Docker Engine, Docker Compose v2.24.4 or newer, and Python 3 with `venv`.
 2. Copy the repository to `/opt/pesaguard/api`.
 3. Ensure the dedicated non-login `pesaguard` account exists. Create the

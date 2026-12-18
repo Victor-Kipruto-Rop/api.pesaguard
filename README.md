@@ -134,12 +134,6 @@ The KRA/BRS registry path is separate: the API repository currently supports a r
 
 OpenTelemetry tracing setup, collector configuration, Jaeger UI, and production verification are documented in [docs/operations/OPENTELEMETRY.md](docs/operations/OPENTELEMETRY.md).
 
-## Render staging deployment
-
-The Docker-first Render staging stack is defined in [render.yaml](render.yaml). It deploys the API and four background workers from the same immutable GHCR image, with managed PostgreSQL and Key Value plus a private, disk-backed Redpanda broker. It is staging-only and does not modify the existing production service or production data. See [Render deployment operations](docs/operations/RENDER_DEPLOYMENT.md) for the Blueprint sync, secrets, GitHub environment variables, and rollout checks.
-
-The staging release workflow applies migrations, deploys the same scanned image digest to every application service, polls each Render deployment, and verifies dependency readiness at `/health`. Do not sync billable Render resources until pricing and the staging-only data scope are approved.
-
 ## Linux VPS deployment
 
 The lean VPS deployment profile is documented in
@@ -272,9 +266,9 @@ The monitor automatically opens or updates an incident when the measured overall
 
 ### Continuous monitoring architecture
 
-The existing Render workflow-scheduler worker owns the central monitor loop. It calls `POST /public/status/monitor` every 60 seconds using `PESAGUARD_STATUS_MONITOR_TOKEN`; this avoids creating a separate billable Cron Job. The GitHub Actions monitor workflow is manual-only as an emergency trigger and does not poll on a schedule.
+The VPS workflow-scheduler worker owns the central monitor loop. It calls `POST /public/status/monitor` every 60 seconds using `PESAGUARD_STATUS_MONITOR_TOKEN`. The GitHub Actions monitor workflow is manual-only as an emergency trigger and does not poll on a schedule.
 
-The Render staging Blueprint wraps the existing reconciliation, RQ transaction/webhook/background, communications and workflow-scheduler workers with `scripts/run_status_monitored_worker.py`. Each wrapper sends a heartbeat every 30 seconds. A heartbeat expires after 120 seconds; missing/stale workers are never presented as operational. The worker IDs are `transaction-processing`, `reconciliation`, `notifications-email`, `workflow-scheduler`, `background-processing` and `webhooks`. Only the IDs explicitly allowlisted by the API are accepted.
+The VPS Compose stack wraps the reconciliation, RQ transaction/webhook/background, communications and workflow-scheduler workers with `scripts/run_status_monitored_worker.py`. Each wrapper sends a heartbeat every 30 seconds. A heartbeat expires after 120 seconds; missing/stale workers are never presented as operational. The worker IDs are `transaction-processing`, `reconciliation`, `notifications-email`, `workflow-scheduler`, `background-processing` and `webhooks`. Only the IDs explicitly allowlisted by the API are accepted.
 
 External HTTP probes cover:
 - `https://api.pesaguard.co.ke/health` and the API's internal dependency readiness;

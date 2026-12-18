@@ -2642,7 +2642,7 @@ def test_reconciliation_results_collection_is_paginated_filtered_and_tenant_scop
                 id=f"test-org-{tenant_id}",
                 tenant_id=tenant_id,
             ).one()
-            organization.settings = {"activation": {"status": "ACTIVE"}}
+            organization.settings = {"activation": {"status": "ACTIVE", "activated_by_user_id": "test-platform-admin"}}
         session.commit()
     finally:
         session.close()

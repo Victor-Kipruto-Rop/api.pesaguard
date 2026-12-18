@@ -13,46 +13,18 @@ def _workflow(path: str):
     )
 
 
-def test_release_promotes_only_staging_verified_digest_after_manual_request():
+def test_release_verifies_and_publishes_without_deploying():
     workflow = _workflow(".github/workflows/release.yml")
     jobs = workflow["jobs"]
-    staging = jobs["staging"]
-    production = jobs["production"]
-
+    assert set(jobs) == {"verify", "publish", "integration"}
     assert "workflow_dispatch" in workflow["on"]
-    assert workflow["on"]["workflow_dispatch"]["inputs"]["promote_production"]["default"] == "false"
-    assert production["environment"] == "production"
-    assert "staging" in production["needs"]
-    assert "inputs.promote_production" in production["if"]
-    assert "github.ref == 'refs/heads/main'" in production["if"]
-    assert "github.event_name == 'workflow_dispatch'" in production["if"]
-    steps = production["steps"]
-    evidence_gate = next(
-        step for step in steps if step.get("name") == "Verify release evidence for the exact staged artifact"
-    )
-    assert evidence_gate["name"] == "Verify release evidence for the exact staged artifact"
-    assert evidence_gate["env"]["PRODUCTION_RELEASE_EVIDENCE_JSON"] == "${{ vars.PRODUCTION_RELEASE_EVIDENCE_JSON }}"
-    assert "--expected-digest" in evidence_gate["run"]
-    assert "--expected-revision" in evidence_gate["run"]
-
-    expected_digest = "${{ needs.publish.outputs.image }}@${{ needs.publish.outputs.digest }}"
-    for deployment in (staging, production):
-        deploy_step = next(
-            step for step in deployment["steps"] if step.get("env", {}).get("IMAGE_REF")
-        )
-        assert deploy_step["env"]["IMAGE_REF"] == expected_digest
-        assert '--data-urlencode "imgURL=$IMAGE_REF"' in deploy_step["run"]
-        health_step = deployment["steps"][-1]
-        assert health_step["env"]["EXPECTED_REVISION"] == "${{ github.sha }}"
-        assert 'payload.get("release") == os.environ["EXPECTED_REVISION"]' in health_step["run"]
-
-    assert any(
-        step.get("name") == "Wait for the production deployment to become live"
-        for step in steps
-    )
     publish = jobs["publish"]
+    assert set(publish["needs"]) == {"verify", "integration"}
     build_step = next(step for step in publish["steps"] if step.get("id") == "build")
+    assert build_step["with"]["push"] == "true"
     assert "PESAGUARD_BUILD_REVISION=${{ github.sha }}" in build_step["with"]["build-args"]
+    assert "${{ github.sha }}" in build_step["with"]["tags"]
+    assert any(step.get("name") == "Scan published image" for step in publish["steps"])
 
 
 def test_service_integration_uses_a_dedicated_kafka_gate():
