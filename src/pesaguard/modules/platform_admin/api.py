@@ -144,6 +144,19 @@ AdminSession = Annotated[Session, Depends(get_admin_session)]
 EmailStudioWriteSession = Annotated[Session, Depends(get_email_studio_write_session)]
 
 
+@router.get("/developer/{resource}")
+def admin_developer_directory(
+    resource: str,
+    principal: AdminPrincipal,
+    page: int = Query(default=0, ge=0),
+    pageSize: int = Query(default=25, ge=1, le=100),
+) -> dict:
+    """Read the independent developer service through a short-lived operator token."""
+    from .developer_bridge import read_developer_resource
+
+    return read_developer_resource(principal, resource, page, pageSize)
+
+
 @router.get("/mpesa/integrations")
 def admin_mpesa_integrations(
     principal: AdminPrincipal, session: AdminSession, response: Response,
