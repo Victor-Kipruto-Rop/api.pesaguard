@@ -117,6 +117,39 @@ class Transaction(Base):
     __mapper_args__ = {"version_id_col": version}
 
 
+class DeveloperSettlementEvidence(Base):
+    """Per-payment evidence imported by an authorized Core operator, never synthesized."""
+
+    __tablename__ = "developer_settlement_evidence"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "organization_id", "transaction_id"],
+            ["transactions.tenant_id", "transactions.organization_id", "transactions.id"],
+            name="fk_dev_settlement_transaction_scope", ondelete="CASCADE",
+        ),
+        UniqueConstraint("tenant_id", "organization_id", "transaction_id",
+                         name="uq_dev_settlement_transaction"),
+        UniqueConstraint("tenant_id", "organization_id", "settlement_reference",
+                         name="uq_dev_settlement_reference"),
+        CheckConstraint("settlement_amount >= 0", name="ck_dev_settlement_nonnegative"),
+        CheckConstraint("length(currency) = 3 AND currency = upper(currency)", name="ck_dev_settlement_iso"),
+        Index("ix_dev_settlement_scope_at", "tenant_id", "organization_id", "settled_at", "id"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(128), nullable=False)
+    organization_id = Column(String(128), nullable=False)
+    transaction_id = Column(String(64), nullable=False)
+    settlement_reference = Column(String(128), nullable=False)
+    settlement_amount = Column(Numeric(18, 2), nullable=False)
+    currency = Column(String(3), nullable=False)
+    settled_at = Column(DateTime(timezone=True), nullable=False)
+    source_sha256 = Column(String(64), nullable=False)
+    authorized_by = Column(String(128), nullable=False)
+    change_ref = Column(String(128), nullable=False)
+    recorded_at = Column(DateTime(timezone=True), nullable=False)
+
+
 class TransformationRecord(Base):
     """Append-only evidence for each immutable transaction data stage."""
 

@@ -38,6 +38,7 @@ from action_audit import (
     record_audit_log_access,
     sanitize_details,
 )
+from pesaguard.modules.developer_finance.routes import create_finance_blueprint, is_finance_bridge_path
 from pesaguard.modules.notifications.models import CommunicationOutboxEntry
 from pesaguard_backend_pipeline.workflow_models import TenantWorkflowRecord
 from action_audit import Base as AuditBase
@@ -874,6 +875,8 @@ app.register_blueprint(
     )
 )
 app.register_blueprint(create_expected_payment_blueprint(SessionLocal))
+# Use the primary for the grant's current tenant/organization lifecycle state.
+app.register_blueprint(create_finance_blueprint(lambda: SessionLocal(read_only=False)))
 
 
 def _bind_developer_key_query_scope(session: Session) -> None:
@@ -3009,9 +3012,11 @@ def enforce_api_security():
         return jsonify({"error": "forbidden_source", "message": "Access denied from this source."}), 403
 
     client_identity = client_ip
-    auth_header = request.headers.get("Authorization", "")
+    internal_finance = is_finance_bridge_path(request.path)
+    # The Finance credential is not an end-user JWT or a PesaGuard API key.
+    auth_header = "" if internal_finance else request.headers.get("Authorization", "")
     token = _bearer_token(auth_header)
-    api_key = request.headers.get("X-API-Key", "").strip()
+    api_key = "" if internal_finance else request.headers.get("X-API-Key", "").strip()
     if token and token.startswith("pgk_"):
         if api_key:
             return jsonify({"error": "ambiguous_authentication", "message": "Use either bearer or API-key authentication, not both."}), 400
@@ -3109,6 +3114,7 @@ def enforce_api_security():
         and not internal_key_sync
         and not internal_tenant_resolve
         and not internal_key_lifecycle
+        and not internal_finance
     ):
         if not token and not api_key:
             record_security_event()
@@ -3149,6 +3155,7 @@ def enforce_api_security():
         response.status_code = 429
         response.headers["Retry-After"] = str(status.get("retry_after", 60))
         return response
+
 
 
 class _InvalidDeveloperApiKeySyncPayload(ValueError):
