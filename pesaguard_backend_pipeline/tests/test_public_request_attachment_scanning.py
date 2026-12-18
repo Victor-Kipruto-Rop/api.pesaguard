@@ -79,3 +79,15 @@ def test_scanner_rejects_an_incomplete_clean_response(monkeypatch):
 
     with pytest.raises(AttachmentScannerUnavailable):
         scan_request_attachment(io.BytesIO(b"sample document"))
+
+
+def test_scanner_rejects_unexpected_success_text(monkeypatch):
+    connection = FakeClamSocket(b"unexpected: OK\0")
+    monkeypatch.setenv("PESAGUARD_CLAMD_HOST", "127.0.0.1")
+    monkeypatch.setattr(
+        "pesaguard.modules.support.attachment_scanning.socket.create_connection",
+        lambda *_args, **_kwargs: connection,
+    )
+
+    with pytest.raises(AttachmentScannerUnavailable):
+        scan_request_attachment(io.BytesIO(b"sample document"))

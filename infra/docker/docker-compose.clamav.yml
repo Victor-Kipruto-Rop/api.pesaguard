@@ -1,0 +1,20 @@
+# Apply alongside docker-compose.yml when the API and scanner share one private
+# Compose network. No ClamAV port is published on the VPS host.
+services:
+  clamd:
+    image: clamav/clamav:1.5.5
+    restart: unless-stopped
+    volumes:
+      - clamav_signatures:/var/lib/clamav
+
+  dashboard_api:
+    environment:
+      PESAGUARD_CLAMD_HOST: clamd
+      PESAGUARD_CLAMD_PORT: "3310"
+      PESAGUARD_CLAMD_TIMEOUT_SECONDS: "30"
+    depends_on:
+      clamd:
+        condition: service_healthy
+
+volumes:
+  clamav_signatures:

@@ -144,4 +144,15 @@ restarts workers, or approaches OOM, stop the rollout and move worker/database
 load to appropriately sized infrastructure. Do not reduce the worker set or
 bypass Kafka/Redis readiness to make health checks green.
 
+New organization certificate uploads require a private ClamAV scanner. The
+optional `infra/docker/docker-compose.clamav.yml` overlay attaches it to the
+API's Compose network without publishing port 3310. Include this fourth file
+in every `docker compose` invocation and in the installed service unit only
+after a capacity trial. ClamAV recommends at least 3 GiB RAM for the scanner
+alone, with additional memory needed for the API, database, and workers. A
+2-GB host is below that recommendation. Check container memory, host swapping,
+scanner health, and `/readyz`; if capacity is insufficient, leave uploads
+fail closed and move the scanner to a larger private VPS. Verify a clean file
+and EICAR detection using `scripts/check_clamd.py` before accepting uploads.
+
 Do not publish PostgreSQL or Redis host ports. Permit public ingress only on TCP 80 and 443.

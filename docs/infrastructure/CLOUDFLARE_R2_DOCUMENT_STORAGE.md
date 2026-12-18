@@ -10,6 +10,17 @@ serving these uploads or downloads must receive the same bucket configuration. T
 must be durable and shared across production instances; local filesystem storage is not a
 production substitute.
 
+New organization registration certificates always use this private R2 bucket under
+`organization-applications/<request-id>/<sha256>`. The API scans each upload, encrypts
+its bytes with AES-256-GCM using the configured payload encryption key and the object
+key as authenticated context, then stores only encrypted bytes. The request database
+holds the encrypted metadata and plaintext checksum. There is no public bucket URL or
+presigned document link. A platform administrator downloads through the authenticated
+API, which decrypts and checks integrity before responding. Production and staging API
+startup requires valid R2 settings even when older onboarding documents still use the
+database storage adapter. Keep `PESAGUARD_PAYLOAD_ENCRYPTION_KEY_PREVIOUS` during key
+rotation until all stored certificates have been re-encrypted with the active key.
+
 Request-tracker uploads are limited to 10 MB and must pass ClamAV scanning before they are
 written to R2. Configure a private ClamAV daemon reachable only from the API network:
 
@@ -23,6 +34,38 @@ The API uses ClamAV's `INSTREAM` protocol and fails closed: unavailable, invalid
 non-clean scanner results are rejected without creating an attachment record or R2 object.
 Do not expose an unauthenticated ClamAV listener to the public internet. Scanner configuration
 is required in every environment where customer uploads are enabled.
+
+For the VPS API, apply `infra/docker/docker-compose.clamav.yml` after the base,
+production, and VPS Compose files. The overlay
+starts the pinned official ClamAV image, persists signature updates, sets the API's
+scanner host to `clamd`, and publishes no scanner port on the VPS. ClamAV recommends
+at least 3 GiB RAM for the scanner alone and 4 GiB preferred. A shared API host needs
+additional memory for its API, database, workers, and signature reload peaks. Do not
+add the overlay to a resource-constrained live host until a measured capacity trial
+shows stable memory and no sustained swapping. Before enabling customer uploads,
+check memory and disk capacity, wait for the scanner health check, then
+run the clean and EICAR test from inside the API container:
+
+```bash
+docker compose --env-file .env -f infra/docker/docker-compose.yml \
+  -f infra/docker/docker-compose.production.yml -f infra/docker/docker-compose.vps.yml \
+  -f infra/docker/docker-compose.clamav.yml config --quiet
+docker compose --env-file .env -f infra/docker/docker-compose.yml \
+  -f infra/docker/docker-compose.production.yml -f infra/docker/docker-compose.vps.yml \
+  -f infra/docker/docker-compose.clamav.yml up -d clamd dashboard_api
+docker compose --env-file .env -f infra/docker/docker-compose.yml \
+  -f infra/docker/docker-compose.production.yml -f infra/docker/docker-compose.vps.yml \
+  -f infra/docker/docker-compose.clamav.yml exec -T dashboard_api \
+  python scripts/check_clamd.py
+```
+
+If the API stays on Render while the scanner runs on a VPS, `clamd` is not a
+reachable hostname. Establish a private authenticated network path first and set
+`PESAGUARD_CLAMD_HOST` to its private endpoint in the API environment. ClamAV's
+TCP protocol has no authentication or TLS; never publish port 3310 to the public
+internet as a shortcut. Confirm connectivity and run the same clean/EICAR check
+from the deployed API environment before allowing document submissions. A
+scanner outage leaves uploads unavailable by design.
 
 Create an R2 API token restricted to the document bucket with object read/write/delete permission.
 For the API-specific systemd deployment profile, configure these server-only

@@ -22,7 +22,11 @@ from communications.models import (
     CommunicationWebhookEvent,
 )
 from communications.providers.resend import ResendEmailProvider
-from pesaguard_backend_pipeline.data_protection import decrypt_value
+from pesaguard_backend_pipeline.data_protection import decrypt_document_bytes, decrypt_value
+from pesaguard.modules.support.attachment_scanning import (
+    AttachmentMalwareDetected,
+    AttachmentScannerUnavailable,
+)
 from flask import Flask
 from models import (
     AssistedOnboardingCase,
@@ -3376,6 +3380,204 @@ def test_access_application_requires_acknowledgements_and_persists_organization_
         assert "What happens next?" in acknowledgement.message
         assert "does not activate a workspace" in acknowledgement.message
         assert "https://www.pesaguard.co.ke" in acknowledgement.message
+
+
+def test_unified_organization_request_scans_stores_and_requires_certificate_review(
+    public_contact_client, monkeypatch,
+):
+    import assisted_onboarding_intake as intake
+
+    client, session_factory, _provider = public_contact_client
+    stored = {}
+
+    class FakeObjectStore:
+        def put_stream(self, key, stream, content_type):
+            stored[key] = (stream.read(), content_type)
+
+        def open_stream(self, key):
+            return io.BytesIO(stored[key][0])
+
+        def delete(self, key):
+            stored.pop(key, None)
+
+    monkeypatch.setattr(intake, "R2ObjectStore", FakeObjectStore)
+    monkeypatch.setattr(intake, "scan_request_attachment", lambda _stream: None)
+    monkeypatch.setenv("PESAGUARD_EMAIL_DELIVERY_ENCRYPTION_KEY", base64.b64encode(b"k" * 32).decode())
+    application = {
+        "full_name": "Amina Wanjiku",
+        "work_email": " AMINA.WANJIKU@EXAMPLE.COM ",
+        "phone": "+254712345678",
+        "organization_name": "Example SACCO",
+        "organization_type": "SACCO",
+        "registration_number": "C.12345",
+        "country": "Kenya",
+        "terms_acknowledgement": True,
+        "authorized_submission": True,
+        "consent": True,
+    }
+    key = str(uuid.uuid4())
+
+    def submit(content=b"%PDF-1.7\ncertificate"):
+        return client.post(
+            "/auth/onboarding/public/organization-applications",
+            data={"application": json.dumps(application), "certificate": (io.BytesIO(content), "registration.pdf", "application/pdf")},
+            content_type="multipart/form-data",
+            headers={"Idempotency-Key": key},
+        )
+
+    first = submit()
+    assert first.status_code == 201
+    replay = submit()
+    assert replay.status_code == 201
+    assert replay.get_json()["reference"] == first.get_json()["reference"]
+    assert len(stored) == 1
+    key = str(uuid.uuid4())
+    second_application = submit()
+    assert second_application.status_code == 409
+    assert second_application.get_json()["error"] == "application_already_exists"
+    assert len(stored) == 1
+    with session_factory() as session:
+        item = session.query(AssistedOnboardingRequest).one()
+        assert item.work_email == "amina.wanjiku@example.com"
+        details = json.loads(decrypt_value(item.encrypted_details))
+        assert details["intake_version"] == "unified_v1"
+        assert details["certificate"]["review_status"] == "pending_review"
+        object_key = details["certificate"]["object_key"]
+        assert stored[object_key][1] == "application/octet-stream"
+        assert not stored[object_key][0].startswith(b"%PDF-")
+        assert decrypt_document_bytes(stored[object_key][0], object_key=object_key).startswith(b"%PDF-")
+        assert details["certificate"]["encryption"] == "AES-256-GCM-v1"
+        request_id = item.id
+
+    principal = User("operations-admin", "operations-admin", "ops-tenant", ["super-admin"], ["manage:all_tenants"])
+    monkeypatch.setattr(AuthRBAC, "verify_token", classmethod(lambda _cls, _token: principal))
+    monkeypatch.setattr(AuthRBAC, "check_permission", classmethod(lambda _cls, user, permission: permission in user.permissions))
+    admin_headers = {"Authorization": "Bearer assisted-test-token"}
+    details_response = client.get(f"/auth/onboarding/admin/assisted-requests/{request_id}", headers=admin_headers)
+    assert details_response.status_code == 200
+    assert "object_key" not in details_response.get_json()["request"]["details"]["certificate"]
+    blocked = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={"status": "APPROVED", "customer_visible_update": "Approved after review."},
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert blocked.status_code == 409
+    assert blocked.get_json()["error"] == "certificate_verification_required"
+    reviewed = client.post(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}/certificate/review",
+        json={"decision": "verified"},
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert reviewed.status_code == 200
+    download = client.get(f"/auth/onboarding/admin/assisted-requests/{request_id}/certificate", headers=admin_headers)
+    assert download.status_code == 200
+    assert download.data.startswith(b"%PDF-")
+    encrypted_bytes, encrypted_type = stored[object_key]
+    stored[object_key] = (encrypted_bytes[:-1] + bytes([encrypted_bytes[-1] ^ 1]), encrypted_type)
+    tampered_download = client.get(f"/auth/onboarding/admin/assisted-requests/{request_id}/certificate", headers=admin_headers)
+    assert tampered_download.status_code == 503
+    stored[object_key] = (encrypted_bytes, encrypted_type)
+    monkeypatch.setattr(intake, "_invitation_email", lambda **_kwargs: SimpleNamespace(ok=True))
+    started = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={"status": "IN_PROGRESS", "customer_visible_update": "Reviewing your organization."},
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert started.status_code == 200
+    approved = client.patch(
+        f"/auth/onboarding/admin/assisted-requests/{request_id}",
+        json={"status": "APPROVED", "customer_visible_update": "Your registration was approved."},
+        headers={**admin_headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert approved.status_code == 200, approved.get_json()
+    assert approved.get_json()["invitation_email_accepted"] is True
+    with session_factory() as session:
+        assert session.query(Organization).count() == 1
+        assert session.query(AssistedOnboardingCase).count() == 1
+        assert session.query(OrganizationInvitation).count() == 1
+        organization = session.query(Organization).one()
+        assert organization.tenant_id != "ops-tenant"
+        assert session.query(OrganizationInvitation).one().tenant_id == organization.tenant_id
+        submission = session.query(OnboardingSubmission).one()
+        assert submission.tenant_id == organization.tenant_id
+        assert submission.metadata_json["direct_access"] is True
+        assert submission.application_status == "INVITED"
+
+
+def test_unified_organization_request_rejects_invalid_certificate(public_contact_client, monkeypatch):
+    import assisted_onboarding_intake as intake
+
+    client, session_factory, _provider = public_contact_client
+    monkeypatch.setattr(intake, "scan_request_attachment", lambda _stream: None)
+    response = client.post(
+        "/auth/onboarding/public/organization-applications",
+        data={
+            "application": json.dumps({
+                "full_name": "Amina Wanjiku", "work_email": "amina@example.com", "phone": "+254712345678",
+                "organization_name": "Example SACCO", "organization_type": "SACCO",
+                "registration_number": "C.12345", "country": "Kenya",
+                "terms_acknowledgement": True, "authorized_submission": True, "consent": True,
+            }),
+            "certificate": (io.BytesIO(b"not a PDF"), "registration.pdf", "application/pdf"),
+        },
+        content_type="multipart/form-data",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 400
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).count() == 0
+
+
+def test_legacy_public_onboarding_cannot_create_organization_request_in_staging(
+    public_contact_client, monkeypatch,
+):
+    client, session_factory, _provider = public_contact_client
+    monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
+    response = client.post(
+        "/auth/onboarding/public/assisted-requests",
+        json={**valid_assisted_onboarding_payload(),
+              "request_type": "access_application",
+              "terms_acknowledgement": True,
+              "authorized_submission": True},
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == 410
+    assert response.get_json()["error"] == "request_access_required"
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).count() == 0
+
+
+@pytest.mark.parametrize("scanner_error,expected_status", [
+    (AttachmentMalwareDetected, 422),
+    (AttachmentScannerUnavailable, 503),
+])
+def test_unified_organization_request_fails_closed_on_scanner_result(
+    public_contact_client, monkeypatch, scanner_error, expected_status,
+):
+    import assisted_onboarding_intake as intake
+
+    client, session_factory, _provider = public_contact_client
+    def deny_upload(_stream):
+        raise scanner_error("private scanner detail")
+    monkeypatch.setattr(intake, "scan_request_attachment", deny_upload)
+    response = client.post(
+        "/auth/onboarding/public/organization-applications",
+        data={
+            "application": json.dumps({
+                "full_name": "Amina Wanjiku", "work_email": "amina@example.com", "phone": "+254712345678",
+                "organization_name": "Example SACCO", "organization_type": "SACCO",
+                "registration_number": "C.12345", "country": "Kenya",
+                "terms_acknowledgement": True, "authorized_submission": True, "consent": True,
+            }),
+            "certificate": (io.BytesIO(b"%PDF-1.7\nexample"), "registration.pdf", "application/pdf"),
+        },
+        content_type="multipart/form-data",
+        headers={"Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert response.status_code == expected_status
+    assert "private scanner detail" not in response.get_data(as_text=True)
+    with session_factory() as session:
+        assert session.query(AssistedOnboardingRequest).count() == 0
 
 
 def test_access_application_duplicate_is_flagged_for_operations_only(

@@ -72,6 +72,29 @@ from werkzeug.exceptions import BadRequest
 TEST_PASSWORD = "Tamarind-Cobalt-451!Quartz"
 
 
+def _seed_accepted_formal_application(session, *, tenant_id, organization_id, user_id):
+    """Give a legacy review test the durable submission evidence its queue requires."""
+    now = datetime.now(UTC)
+    submission_id = f"formal-review-{uuid.uuid4().hex[:16]}"
+    session.add(OnboardingSubmission(
+        id=submission_id,
+        tenant_id=tenant_id,
+        organization_id=organization_id,
+        requested_by_user_id=user_id,
+        application_reference=f"PG-{uuid.uuid4().hex[:12].upper()}",
+        application_status="SUBMITTED",
+        organization_verification_status="SUBMITTED",
+        activation_workflow_id=f"activation-{uuid.uuid4().hex[:12]}",
+        idempotency_key=f"formal-review-{uuid.uuid4().hex}",
+        status="submitted",
+        submitted_at=now,
+        created_at=now,
+        updated_at=now,
+    ))
+    session.commit()
+    return submission_id
+
+
 def test_onboarding_agreements_use_published_documents_and_defer_unpublished_dpa(monkeypatch):
     for name in (
         "PESAGUARD_ENVIRONMENT",
@@ -769,6 +792,7 @@ def test_admin_application_detail_projects_encrypted_snapshot_without_provider_s
                         "content_sha256": "private-hash",
                     }],
                 }),
+                queued_at=now,
                 created_at=now,
             ),
         ])
@@ -1511,9 +1535,8 @@ def test_workspace_approval_requires_admin_activation_and_active_membership():
 
         assert _organization_workspace_access_allowed(principal) is False
 
-        # The legacy administrator approval workflow records an explicit
-        # activation actor on the organization instead of advancing the
-        # centralized submission provisioning fields.
+        # A legacy activation marker cannot grant access while a current
+        # application still lacks completed provisioning evidence.
         with SessionLocal() as session:
             organization = session.query(Organization).filter_by(
                 id=organization_id,
@@ -1525,6 +1548,15 @@ def test_workspace_approval_requires_admin_activation_and_active_membership():
                     "activated_by_user_id": f"admin-{suffix}",
                 },
             }
+            session.commit()
+        assert _organization_workspace_access_allowed(principal) is False
+        with SessionLocal() as session:
+            submission = session.query(OnboardingSubmission).filter_by(
+                id=submission_id, tenant_id=tenant_id,
+            ).one()
+            submission.application_status = "ACTIVE"
+            submission.provisioning_status = "ACTIVE"
+            submission.organization_verification_status = "VERIFIED"
             session.commit()
         assert _organization_workspace_access_allowed(principal) is True
 
@@ -2639,6 +2671,10 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
     assert previous_version.status_code == 200
     assert previous_version.data == b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
 
+    with SessionLocal() as session:
+        formal_submission_id = _seed_accepted_formal_application(
+            session, tenant_id=tenant_id, organization_id=organization_id, user_id=user_id,
+        )
     operations_admin = User(
         user_id=f"evidence-reviewer-{uuid.uuid4().hex[:8]}",
         username="evidence-reviewer",
@@ -2850,6 +2886,9 @@ def test_onboarding_progress_resumes_and_completion_is_idempotent(client, monkey
             item["id"] != third_upload.get_json()["document"]["id"]
             for item in remaining_reviews
         )
+    with SessionLocal() as session:
+        session.query(OnboardingSubmission).filter_by(id=formal_submission_id).delete()
+        session.commit()
 
     invalid = client.post(
         "/auth/onboarding/progress",
@@ -3326,6 +3365,10 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
         attributes["onboarding_completed"] = True
         account.attributes = attributes
         session.commit()
+    with SessionLocal() as session:
+        formal_submission_id = _seed_accepted_formal_application(
+            session, tenant_id=tenant_id, organization_id=organization_id, user_id=user_id,
+        )
     reviewer_login = client.post(
         "/auth/login",
         json={"username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id},
@@ -3412,13 +3455,14 @@ def test_verification_review_submission_and_decision_are_idempotent(client, monk
         ).delete()
         session.query(CommunicationOutboxEntry).filter_by(tenant_id=tenant_id).delete()
         session.query(CommunicationNotification).filter_by(tenant_id=tenant_id).delete()
+        session.query(OnboardingSubmission).filter_by(id=formal_submission_id).delete()
         session.query(UserSession).filter_by(user_id=user_id, tenant_id=tenant_id).delete()
         session.query(UserIdentity).filter_by(email=email, tenant_id=tenant_id).delete()
         session.query(UserAccount).filter_by(email=email, tenant_id=tenant_id).delete()
         session.commit()
 
 
-def test_staging_registration_never_exposes_verification_token(client, monkeypatch):
+def test_staging_registration_requires_approved_invitation(client, monkeypatch):
     monkeypatch.setenv("PESAGUARD_ENVIRONMENT", "staging")
     monkeypatch.setenv("PESAGUARD_ENV", "staging")
     monkeypatch.setenv("PESAGUARD_AUDIT_SIGNING_KEY", base64.b64encode(bytes(32)).decode())
@@ -3437,9 +3481,11 @@ def test_staging_registration_never_exposes_verification_token(client, monkeypat
             "phone": "+254700000003",
         },
     )
-    assert response.status_code == 201, response.get_data(as_text=True)
+    assert response.status_code == 403, response.get_data(as_text=True)
+    assert response.get_json()["error"] == "invitation_required"
     assert "verification_token" not in response.get_json()
-    _clean_user_email(email, response.get_json()["user"]["tenant_id"])
+    with SessionLocal() as session:
+        assert session.query(UserAccount).filter_by(email=email).count() == 0
 
 
 def test_registration_assigns_unique_tenant_admin_and_rejects_client_tenant(client):
@@ -5734,6 +5780,97 @@ def test_totp_recovery_email_and_reset_workflow(client, monkeypatch):
     _clean_user_email(email, tenant_id)
 
 
+def test_approved_public_request_invitation_queues_one_provisioning_job(client):
+    from pesaguard_backend_pipeline.data_protection import encrypt_value
+
+    email = f"direct-invite-{uuid.uuid4().hex}@example.com"
+    registration = client.post("/auth/register", json={
+        "username": f"direct-invite-{uuid.uuid4().hex[:12]}",
+        "email": email,
+        "password": TEST_PASSWORD,
+        "terms_accepted": True,
+    })
+    assert registration.status_code == 201
+    tenant_id = registration.get_json()["user"]["tenant_id"]
+    verified = client.post("/auth/verify-email", json={
+        "email": email,
+        "token": registration.get_json()["verification_token"],
+        "tenant_id": tenant_id,
+    })
+    assert verified.status_code == 200
+    login = client.post("/auth/login", json={
+        "username": email, "password": TEST_PASSWORD, "tenant_id": tenant_id,
+    })
+    assert login.status_code == 200
+    user_id = login.get_json()["user"]["id"]
+    token = f"direct-invitation-{uuid.uuid4().hex}{uuid.uuid4().hex}"
+    organization_id = f"org-direct-{uuid.uuid4().hex[:12]}"
+    invitation_id = f"invite-direct-{uuid.uuid4().hex[:12]}"
+    request_id = f"assisted_request_{uuid.uuid4().hex[:20]}"
+    now = datetime.now(UTC)
+    with SessionLocal() as session:
+        organization = Organization(
+            id=organization_id, tenant_id=tenant_id,
+            name="Direct Organization", slug=f"direct-{uuid.uuid4().hex[:10]}",
+            onboarding_method="ASSISTED", status="draft", settings={},
+        )
+        invitation = OrganizationInvitation(
+            id=invitation_id, tenant_id=tenant_id, organization_id=organization_id,
+            email=email, role="owner", invitation_type="onboarding_admin",
+            token_digest=hashlib.sha256(token.encode()).hexdigest(), status="pending",
+            provider_status="accepted", invited_by_user_id="platform-operator",
+            created_at=now, expires_at=now + timedelta(days=1),
+        )
+        session.add_all([organization, invitation, AssistedOnboardingRequest(
+            id=request_id, reference_number=f"PG-ASSIST-2026-{uuid.uuid4().hex[:10].upper()}",
+            idempotency_key=str(uuid.uuid4()),
+            payload_fingerprint=hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+            idempotency_client_fingerprint=hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+            full_name="Direct Owner", work_email=email, organization_name="Direct Organization",
+            request_type="access_application", requested_role="owner", status="APPROVED",
+            encrypted_details=encrypt_value(json.dumps({"intake_version": "unified_v1"})),
+            tracking_token_hash=hashlib.sha256(uuid.uuid4().bytes).hexdigest(),
+            tracking_expires_at=now + timedelta(days=30), consent_at=now,
+            created_at=now, updated_at=now,
+        )])
+        session.flush()
+        submission = onboarding_workflow_routes._create_invited_submission(
+            session, tenant_id=tenant_id, organization=organization,
+            invitation=invitation, applicant_user_id="platform-operator",
+        )
+        submission.metadata_json = {"direct_access": True, "source_access_request_id": request_id}
+        session.commit()
+
+    accepted = client.post("/auth/invitations/accept", json={"token": token}, headers={
+        "Authorization": f"Bearer {login.get_json()['access_token']}",
+    })
+    assert accepted.status_code == 200, accepted.get_data(as_text=True)
+    with SessionLocal() as session:
+        submission = session.query(OnboardingSubmission).filter_by(organization_id=organization_id).one()
+        job = session.query(OnboardingProvisioningJob).filter_by(organization_id=organization_id).one()
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        source_request = session.query(AssistedOnboardingRequest).filter_by(id=request_id).one()
+        assert submission.application_status == "APPROVED"
+        assert submission.requested_by_user_id == user_id
+        assert submission.submitted_at is not None
+        assert job.status == "queued"
+        assert account.attributes["onboarding_completed"] is False
+        assert account.attributes["organization_verification"]["status"] == "verified"
+        assert source_request.status == "APPROVED"
+        assert session.query(Organization).filter_by(id=organization_id).one().status == "pending_verification"
+    provisioned = onboarding_workflow_routes.process_queued_onboarding_provisioning(
+        SessionLocal, now=datetime.now(UTC),
+    )
+    assert provisioned == {"claimed": 1, "completed": 1, "failed": 0}
+    with SessionLocal() as session:
+        submission = session.query(OnboardingSubmission).filter_by(organization_id=organization_id).one()
+        source_request = session.query(AssistedOnboardingRequest).filter_by(id=request_id).one()
+        assert submission.application_status == "ACTIVE"
+        assert source_request.status == "FULFILLED"
+        assert session.query(Organization).filter_by(id=organization_id).one().status == "active"
+    _clean_user_email(email, tenant_id)
+
+
 def test_onboarding_invitation_acceptance_attaches_the_owner_and_stays_tenant_scoped(client, monkeypatch):
     import json
 
@@ -6439,7 +6576,7 @@ def test_team_directory_is_scoped_to_the_authenticated_organization(client, monk
                 name="Directory Organization",
                 slug=f"directory-{suffix}",
                 status="active",
-                settings={},
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": f"admin-{suffix}"}},
             ),
             Organization(
                 id=foreign_organization_id,
@@ -6567,7 +6704,7 @@ def test_auditor_document_records_are_organization_scoped_and_analyst_denied(cli
                 name="Document Organization",
                 slug=f"documents-{suffix}",
                 status="active",
-                settings={},
+                settings={"activation": {"status": "ACTIVE", "activated_by_user_id": f"admin-{suffix}"}},
             ),
             Organization(
                 id=foreign_organization_id,
@@ -10194,7 +10331,7 @@ def test_queued_provisioning_worker_claims_once_and_preserves_optional_mpesa(mon
                 provisioning_status="PROVISIONING", integration_status="NOT_CONFIGURED",
                 activation_workflow_id=f"activation-{submission_id}",
                 idempotency_key=f"submit-{submission_id}", status="approved",
-                created_at=now, updated_at=now,
+                submitted_at=now, created_at=now, updated_at=now,
             ),
             OnboardingProvisioningJob(
                 id=f"provision-{uuid.uuid4().hex[:12]}", tenant_id=tenant_id,
@@ -10289,6 +10426,7 @@ def test_provisioning_worker_persists_bounded_retry_history(monkeypatch):
                 activation_workflow_id=f"activation-{submission_id}",
                 idempotency_key=f"submit-{submission_id}",
                 status="approved",
+                submitted_at=now,
                 created_at=now,
                 updated_at=now,
             ),
@@ -10397,6 +10535,7 @@ def test_provisioning_worker_stops_when_owner_account_is_disabled():
                 activation_workflow_id=f"activation-{submission_id}",
                 idempotency_key=f"submit-{submission_id}",
                 status="approved",
+                submitted_at=now,
                 created_at=now,
                 updated_at=now,
             ),
@@ -10505,6 +10644,7 @@ def test_workspace_activation_completes_onboarding_for_accepted_members(client, 
                 activation_workflow_id=f"activation-{submission_id}",
                 idempotency_key=f"submit-{submission_id}",
                 status="approved",
+                submitted_at=now,
                 created_at=now,
                 updated_at=now,
             ),
@@ -10597,6 +10737,7 @@ def test_provisioning_retry_does_not_downgrade_an_already_active_workspace():
                 activation_workflow_id=f"activation-{uuid.uuid4().hex[:8]}",
                 idempotency_key=f"active-submit-{uuid.uuid4().hex}",
                 status="approved",
+                submitted_at=now,
                 created_at=now,
                 updated_at=now,
             ),

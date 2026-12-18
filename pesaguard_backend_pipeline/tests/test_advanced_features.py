@@ -40,6 +40,7 @@ def token_accounts():
     with SessionLocal() as session:
         session.merge(Organization(
             id="org-test-tenant", tenant_id="test-tenant", name="Test Tenant", slug="test-tenant", status="active",
+            settings={"activation": {"status": "ACTIVE", "activated_by_user_id": "test-admin"}},
         ))
         for account in accounts:
             session.merge(account)
