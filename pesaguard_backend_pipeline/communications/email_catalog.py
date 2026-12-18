@@ -706,6 +706,12 @@ def render_catalog_email(
     subject = _render_subject(spec.subject, values)
     if test_mode:
         subject = f"[TEST] {subject}"
+    cta_label = (
+        "Track application"
+        if key == "organization_application_submitted"
+        and str(details.get("request_type", "")).strip().casefold() == "access application"
+        else spec.cta
+    )
     rendered_fields: list[tuple[str, str]] = []
     missing_fields: list[str] = []
     required_fields = (
@@ -750,7 +756,7 @@ def render_catalog_email(
             subject=subject,
             recipient_name=values.get("_identity_recipient_name", "there"),
             fields=rendered_fields,
-            cta_label=spec.cta,
+            cta_label=cta_label,
             action_url=trusted_action_url,
             event_reference=event_reference,
             test_mode=test_mode,
@@ -769,7 +775,7 @@ def render_catalog_email(
                 category_label=template.category.replace("_", " ").title(),
                 recipient_name=name,
                 fields=rendered_fields,
-                cta_label=spec.cta,
+                cta_label=cta_label,
                 action_url=trusted_action_url,
                 event_reference=event_reference,
                 test_mode=test_mode,

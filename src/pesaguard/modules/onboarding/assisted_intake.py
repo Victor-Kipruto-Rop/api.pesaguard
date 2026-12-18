@@ -878,7 +878,7 @@ def _queue_request_emails(
                         "requested_role": str(
                             request_values.get("requested_role", "owner"),
                         ).replace("_", " ").title(),
-                        "access_request_reason": request_values.get("description", ""),
+                        "access_request_reason": request_values.get("description") or "Not provided",
                         "application_owner": record.full_name,
                         "request_type": "Access application",
                         **{
@@ -892,11 +892,20 @@ def _queue_request_emails(
                             f"{request_values['organization_type']} in "
                             f"{request_values['county']}, {request_values['country']}."
                         ),
-                        "document_submission_status": "Not submitted at access-application intake.",
+                        "document_submission_status": (
+                            "Registration certificate received; pending verification."
+                            if request_values.get("certificate_sha256")
+                            else "Not submitted at access-application intake."
+                        ),
                         "m_pesa_configuration_status": "Not configured; optional during onboarding.",
                         "current_application_status": "Under review",
                         "next_steps": (
-                            "PesaGuard's onboarding team will review your organization details. You will receive an email when a decision is made or if additional information is required. "
+                            "PesaGuard's onboarding team will review your organization details. "
+                            + (
+                                "Registration certificate received; pending verification. "
+                                if request_values.get("certificate_sha256") else ""
+                            )
+                            + "You will receive an email when a decision is made or if additional information is required. "
                             "Submitting an application does not activate a workspace. Access is available after approval and completion of the owner invitation process."
                         ),
                     }
@@ -997,16 +1006,20 @@ def _queue_assisted_request_catalog_email(session, record, values: dict[str, Any
             "applicant_email": record.work_email,
             "phone_number": values["phone"],
             "requested_role": values.get("requested_role", "owner"),
-            "job_title": values.get("job_title", ""),
+            "job_title": values.get("job_title") or "Not provided",
             "department": values.get("department") or "Not provided",
-            "preferred_contact_method": values.get("preferred_contact_method", ""),
-            "access_request_reason": values.get("description", ""),
+            "preferred_contact_method": values.get("preferred_contact_method") or "Not provided",
+            "access_request_reason": values.get("description") or "Not provided",
             "contact_information": (
-                f"{values['phone']} via {values['preferred_contact_method']}; "
+                f"{values['phone']}; {values['work_email']}; "
                 f"{values['county']}, {values['country']}"
             ),
             "submission_timestamp": _utc_isoformat(record.created_at),
-            "document_verification_status": "Not submitted at access-application intake.",
+            "document_verification_status": (
+                "Registration certificate received; pending verification."
+                if values.get("certificate_sha256")
+                else "Not submitted at access-application intake."
+            ),
             "m_pesa_configuration_status": "Not configured; optional during onboarding.",
             "current_review_status": "SUBMITTED",
             "submission_status": "SUBMITTED",
