@@ -5296,7 +5296,9 @@ def _onboarding_application_version(
 ) -> str:
     material = {
         "organization_id": organization_id,
-        "onboarding_data": data,
+        # This legacy progress checkbox is not the signed acceptance. The
+        # required document versions are bound separately and checked on submit.
+        "onboarding_data": {key: value for key, value in data.items() if key != "terms_accepted"},
         "agreements": agreements,
         "documents": documents,
         "application_state": application_state or {},
@@ -7482,14 +7484,6 @@ def submit_onboarding_application():
                     str(verification.get("status") or "").strip().lower()
                     if isinstance(verification, dict) else ""
                 )
-                field_provenance = attributes.get("onboarding_field_provenance", {})
-                if is_assisted_application and isinstance(field_provenance, dict):
-                    for field, provenance in field_provenance.items():
-                        if isinstance(provenance, dict):
-                            provenance["business_confirmed"] = True
-                            provenance["confirmed_at"] = _now_utc().isoformat()
-                    attributes["onboarding_field_provenance"] = field_provenance
-                    account.attributes = attributes
                 if verification_status not in {"review_required", "verified"}:
                     return _api_error(
                         "organization_verification_required",
@@ -7575,21 +7569,27 @@ def submit_onboarding_application():
                         "mpesa_configuration": mpesa_application_state,
                     },
                 )
-                if is_assisted_application and confirmed_application_version is None:
+                if confirmed_application_version is None:
                     return _api_error(
                         "applicant_confirmation_required",
                         "Review and explicitly confirm the current application details before submission.",
                         409,
                     )
-                if (
-                    is_assisted_application
-                    and confirmed_application_version != current_application_version
-                ):
+                if confirmed_application_version != current_application_version:
                     return _api_error(
                         "application_changed_since_confirmation",
                         "The application changed after your review. Review the latest details and confirm again.",
                         409,
                     )
+
+                field_provenance = attributes.get("onboarding_field_provenance", {})
+                if is_assisted_application and isinstance(field_provenance, dict):
+                    for field, provenance in field_provenance.items():
+                        if isinstance(provenance, dict):
+                            provenance["business_confirmed"] = True
+                            provenance["confirmed_at"] = _now_utc().isoformat()
+                    attributes["onboarding_field_provenance"] = field_provenance
+                    account.attributes = attributes
 
                 now = _now_utc()
                 mpesa_draft = data.get("mpesa_configuration_draft")

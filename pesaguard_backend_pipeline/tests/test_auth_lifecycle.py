@@ -3882,8 +3882,67 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         ))
         session.commit()
 
-    assisted_case_id = f"assist-application-{uuid.uuid4().hex[:12]}"
     user_id = login.get_json()["user"]["id"]
+    with SessionLocal() as session:
+        account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
+        account.attributes = {
+            **(account.attributes or {}),
+            "onboarding_method": "SELF_SERVICE",
+            "organization_verification": {"status": "review_required", "policy_version": "test-policy"},
+        }
+        session.commit()
+
+    def review_self_service_version():
+        response = client.get(f"/auth/onboarding/review/{organization_id}", headers=headers)
+        assert response.status_code == 200, response.get_data(as_text=True)
+        payload = response.get_json()
+        assert payload["onboarding_method"] == "SELF_SERVICE"
+        assert payload["can_submit"] is True
+        return payload["application_version"]
+
+    old_snapshot = review_self_service_version()
+    # Syncing the legacy checkbox is not a change to the reviewed application
+    # or the accepted agreement versions sent by final submission.
+    checkbox_save = client.post(
+        "/auth/onboarding/progress", headers=headers,
+        json={"current_step": "review", "data": {"terms_accepted": False}},
+    )
+    assert checkbox_save.status_code == 200
+    assert review_self_service_version() == old_snapshot
+
+    changed = client.post(
+        "/auth/onboarding/progress", headers=headers,
+        json={"current_step": "organization", "data": {"physical_address": "2 Sample Road"}},
+    )
+    assert changed.status_code == 200, changed.get_data(as_text=True)
+    assert review_self_service_version() != old_snapshot
+    for index, (version, error_code) in enumerate((
+        (None, "applicant_confirmation_required"),
+        (old_snapshot, "application_changed_since_confirmation"),
+    )):
+        payload = {"organization_id": organization_id, "agreements": published_agreements}
+        if version is not None:
+            payload["confirmed_application_version"] = version
+        rejection = client.post(
+            "/auth/onboarding/submissions",
+            headers={**headers, "Idempotency-Key": f"self-service-review-stale-{index}"},
+            json=payload,
+        )
+        assert rejection.status_code == 409, rejection.get_data(as_text=True)
+        assert rejection.get_json()["error"]["code"] == error_code
+    with SessionLocal() as session:
+        assert session.query(OnboardingSubmission).filter_by(
+            tenant_id=tenant_id,
+            organization_id=organization_id,
+        ).count() == 0
+
+    review_state = client.post(
+        "/auth/onboarding/progress", headers=headers,
+        json={"current_step": "review", "data": {"terms_accepted": True}},
+    )
+    assert review_state.status_code == 200
+
+    assisted_case_id = f"assist-application-{uuid.uuid4().hex[:12]}"
     with SessionLocal() as session:
         account = session.query(UserAccount).filter_by(id=user_id, tenant_id=tenant_id).one()
         attributes = dict(account.attributes or {})
