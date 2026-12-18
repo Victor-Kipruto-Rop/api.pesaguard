@@ -7762,6 +7762,9 @@ def submit_onboarding_application():
                     encrypted_snapshot=encrypt_value(revision_snapshot),
                     created_at=now,
                 ))
+                submission_metadata = dict(existing.metadata_json or {})
+                submission_metadata["applicant_receipt_revision_id"] = submission_revision_id
+                existing.metadata_json = submission_metadata
                 if is_assisted_application:
                     submission_metadata = dict(existing.metadata_json or {})
                     submission_metadata["applicant_confirmation"] = {
@@ -7918,7 +7921,9 @@ def submit_onboarding_application():
             return _api_error("application_submission_failed", "The application could not be submitted. Try again.", 503)
         from pesaguard.workers.onboarding.queue import enqueue_onboarding_submission
 
-        queued = enqueue_onboarding_submission(tenant_id, organization_id, submission_id)
+        queued = enqueue_onboarding_submission(
+            tenant_id, organization_id, submission_id, revision_id=submission_revision_id,
+        )
         if queued.get("status") != "queued" or not isinstance(queued.get("job_id"), str):
             with SessionLocal() as session:
                 submission = session.query(OnboardingSubmission).filter_by(
@@ -8014,6 +8019,8 @@ def submit_onboarding_application():
                 tenant_id=tenant_id,
             ).with_for_update().first()
             queue_accepted_at = _now_utc()
+            submission.status = "submitted"
+            submission.submitted_at = queue_accepted_at
             if account is not None:
                 attributes = dict(account.attributes or {})
                 attributes["onboarding_completed"] = True
@@ -8066,8 +8073,19 @@ def submit_onboarding_application():
                 to_status="SUBMITTED",
                 visibility="customer",
             )
-            # Flush the authoritative submission before isolating the notification outbox write.
+            # Keep the accepted revision authoritative even when a notification cannot be queued.
             session.flush()
+            if account is not None:
+                try:
+                    with session.begin_nested():
+                        from api_core_jobs import queue_accepted_onboarding_receipt
+
+                        queue_accepted_onboarding_receipt(session, submission, revision, account)
+                except (SQLAlchemyError, ValueError, RuntimeError) as error:
+                    logger.warning(
+                        "Applicant receipt not queued during submission; RQ will retry it (error_type=%s).",
+                        type(error).__name__,
+                    )
             if account is not None and organization is not None:
                 try:
                     with session.begin_nested():

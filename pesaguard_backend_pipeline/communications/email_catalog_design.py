@@ -1494,11 +1494,11 @@ def _render_plain_content(
         pass
     elif onboarding_submission_confirmation:
         output.extend((
-            "Our team will review your application and notify you once a decision has been made or if additional information is required.",
+            "Sign in to the Application Portal to see the latest decision or any information we need.",
             "",
             "You can track your application progress through your PesaGuard Application Portal.",
             "",
-            "Your operational workspace will be activated once your organization is approved.",
+            "Workspace access requires approval and successful setup.",
             "",
             "Thank you for choosing PesaGuard.",
             "",
@@ -2240,12 +2240,11 @@ def _render_composition(
     next_panel = (
         '<div style="margin:19px 0 0;color:#40584B;font-size:14px;'
         'line-height:1.65;">'
-        '<p>Our team will review your application and notify you once a decision '
-        'has been made or if additional information is required.</p>'
+        '<p>Sign in to the Application Portal to see the latest decision or any '
+        'information we need.</p>'
         '<p>You can track your application progress through your PesaGuard '
         'Application Portal.</p>'
-        '<p>Your operational workspace will be activated once your organization '
-        'is approved.</p>'
+        '<p>Workspace access requires approval and successful setup.</p>'
         '<p>Thank you for choosing PesaGuard.</p></div>'
         if onboarding_submission_confirmation
         else (

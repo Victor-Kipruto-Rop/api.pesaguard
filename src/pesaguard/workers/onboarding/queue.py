@@ -16,6 +16,8 @@ def enqueue_onboarding_submission(
     tenant_id: str,
     organization_id: str,
     submission_id: str,
+    *,
+    revision_id: str | None = None,
 ) -> Dict[str, Any]:
     """Queue an identifier-only application submission with a stable job ID."""
     try:
@@ -27,9 +29,10 @@ def enqueue_onboarding_submission(
         logger.error("RQ or Redis is unavailable for onboarding submission.")
         return {"status": "failed", "error": "queue_unavailable"}
 
-    identity = hashlib.sha256(
-        f"{tenant_id}\0{organization_id}\0{submission_id}".encode("utf-8")
-    ).hexdigest()[:32]
+    job_key = f"{tenant_id}\0{organization_id}\0{submission_id}"
+    if revision_id is not None:
+        job_key += f"\0{revision_id}"
+    identity = hashlib.sha256(job_key.encode("utf-8")).hexdigest()[:32]
     job_id = f"onboarding-submission-{identity}"
     try:
         connection = create_redis_client(
@@ -62,6 +65,7 @@ def enqueue_onboarding_submission(
             tenant_id,
             organization_id,
             submission_id,
+            *((revision_id,) if revision_id is not None else ()),
             **enqueue_kwargs,
         )
         return {"status": "queued", "job_id": job_id, "queue": RQ_QUEUE_NAME}
@@ -86,7 +90,7 @@ def handle_onboarding_submission_failure(
     from pesaguard.workers.rq_tasks import TaskSessionLocal, handle_job_failure
 
     args = getattr(job, "args", [])
-    if len(args) >= 3 and all(isinstance(value, str) for value in args[:3]):
+    if len(args) == 3 and all(isinstance(value, str) for value in args):
         tenant_id, organization_id, submission_id = args[:3]
         try:
             from pesaguard_backend_pipeline.models import OnboardingSubmission, OrganizationApproval
@@ -97,7 +101,11 @@ def handle_onboarding_submission_failure(
                     tenant_id=tenant_id,
                     organization_id=organization_id,
                 ).with_for_update().first()
-                if submission is not None and submission.status == "queued":
+                if (
+                    submission is not None
+                    and submission.status == "queued"
+                    and not (submission.metadata_json or {}).get("applicant_receipt_revision_id")
+                ):
                     submission.status = "queue_failed"
                     submission.updated_at = datetime.now(timezone.utc)
                     workflow = session.query(OrganizationApproval).filter_by(

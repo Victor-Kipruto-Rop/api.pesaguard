@@ -440,7 +440,7 @@ def test_completed_onboarding_email_uses_application_portal_receipt_copy():
             "organization_name": "Example Umoja SACCO",
             "application_id": reference,
             "submission_date": "January 15, 2026",
-            "current_application_status": "Pending Review",
+            "current_application_status": "Submission received",
         },
         recipient_name="Amina",
         recipient_email="amina@example.test",
@@ -452,7 +452,10 @@ def test_completed_onboarding_email_uses_application_portal_receipt_copy():
     assert "Organization: Example Umoja SACCO" in rendered.text
     assert f"Reference: {reference}" in rendered.text
     assert "Submission Date: January 15, 2026" in rendered.text
-    assert "Status: Pending Review" in rendered.text
+    assert "Status: Submission received" in rendered.text
+    assert "Pending Review" not in rendered.text
+    assert "Pending Review" not in rendered.html
+    assert "see the latest decision" in rendered.text
     assert "You can track your application progress through your PesaGuard Application Portal." in rendered.text
     assert "https://app.pesaguard.co.ke/applications/submitted" in rendered.text
     assert "PesaGuard Team" in rendered.text
