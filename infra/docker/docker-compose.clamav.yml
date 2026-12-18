@@ -8,8 +8,8 @@ services:
       dockerfile: infra/docker/clamav/Dockerfile
     image: pesaguard-clamd:1.5.5-low-memory
     restart: unless-stopped
-    mem_limit: ${PESAGUARD_CLAMD_MEMORY_LIMIT:-1200m}
-    memswap_limit: ${PESAGUARD_CLAMD_MEMORY_SWAP_LIMIT:-1500m}
+    mem_limit: ${PESAGUARD_CLAMD_MEMORY_LIMIT:-1400m}
+    memswap_limit: ${PESAGUARD_CLAMD_MEMORY_SWAP_LIMIT:-1800m}
     cpus: ${PESAGUARD_CLAMD_CPUS:-0.5}
     pids_limit: 128
     volumes:
