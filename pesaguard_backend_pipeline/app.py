@@ -595,6 +595,7 @@ def mpesa_confirmation(environment=None):
         shortcode,
         source_environment,
         organization_id=organization_id,
+        verified_new_integration_id=integration_id if receipt.created else None,
     )
     mpesa_integration_registry.record_callback(
         tenant_id,

@@ -755,6 +755,13 @@ class MpesaIntegrationService:
                     provider.health_details = health
                     provider.updated_at = now
                     if previously_connected:
+                        if integration.environment == "production" and log.service_code == "C2B":
+                            from pesaguard_backend_pipeline.communications.whatsapp_alerts import queue_reconciliation_alerts
+
+                            queue_reconciliation_alerts(
+                                session, tenant_id=tenant_id, organization_id=organization_id,
+                                event_id=f"{integration.id}:{log.id}", kind="mpesa_degraded",
+                            )
                         organization = session.query(Organization).filter_by(
                             id=organization_id,
                             tenant_id=tenant_id,

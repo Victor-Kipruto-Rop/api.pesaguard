@@ -405,6 +405,23 @@ def _persist_atomically(
                     if attributes.get("email_verified") is not True or not recipient.email:
                         continue
                     event_identity = f"{execution_identity}:{recipient.id}"
+                    if str(rule_config.get("severity", "")).upper() in {"HIGH", "CRITICAL"}:
+                        from pesaguard_backend_pipeline.communications.whatsapp_alerts import queue_alert
+                        from pesaguard_backend_pipeline.communications.email_catalog import (
+                            queue_security_in_app_notification,
+                        )
+
+                        queued_whatsapp = queue_alert(
+                            session, tenant_id=tenant_id, organization_id=source_transaction.organization_id,
+                            user_id=recipient.id, event_id=execution_run_id, kind="high_risk",
+                        )
+                        if queued_whatsapp is not None:
+                            queue_security_in_app_notification(
+                                session, key="high_priority_risk_alert", tenant_id=tenant_id,
+                                user_id=recipient.id, organization_id=source_transaction.organization_id,
+                                event_id=event_identity,
+                            )
+                            continue
                     queue_catalog_email_for_account(
                         session,
                         key="high_priority_risk_alert",
@@ -508,6 +525,18 @@ def _persist_atomically(
         except Exception:
             logger.debug("Could not read trace identifiers for reconciliation audit", exc_info=True)
         if created_discrepancy:
+            if (
+                str(evaluation.get("severity", "")).lower() == "critical"
+                and risk_decision.risk_level not in {"HIGH", "CRITICAL"}
+                and not evaluation.get("reconciliation_run_id")
+                and not reconciliation_run_id
+            ):
+                from pesaguard_backend_pipeline.communications.whatsapp_alerts import queue_reconciliation_alerts
+
+                queue_reconciliation_alerts(
+                    session, tenant_id=tenant_id, organization_id=source_transaction.organization_id,
+                    event_id=discrepancy.id, kind="urgent_reconciliation",
+                )
             evidence = evaluation.get("evidence") or {}
             quality_findings = evidence.get("transaction_quality_findings") or []
             reason_candidates = (

@@ -175,6 +175,10 @@ def replay_webhook_event(session: Session, event_id: str, *, provider: str = "af
         raise ValueError("webhook event not found")
     if event.processing_status == "processed":
         return {"status": "already_processed", "event_id": event.id}
+    if event.provider == "reawap":
+        # The live signed handler owns Reawap scope and normalized receipt state.
+        # Do not reinterpret its minimal event projection as an SMS payload.
+        raise ValueError("Reawap receipts are reconciled by the communications worker")
     stored_payload = event.payload or {}
     if event.provider == "resend":
         resend_data = stored_payload.get("data") if isinstance(stored_payload.get("data"), dict) else {}

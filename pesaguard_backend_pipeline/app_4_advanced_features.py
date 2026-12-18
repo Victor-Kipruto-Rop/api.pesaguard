@@ -12033,6 +12033,62 @@ def update_account_preferences():
         session.close()
 
 
+@_idempotent_route("/auth/account/whatsapp-preferences", methods=["GET", "PATCH"])
+@rate_limit(max_requests_per_minute=15, tokens_per_request=1, endpoint_name="auth_account_whatsapp_preferences")
+@require_auth()
+def account_whatsapp_preferences():
+    from pesaguard_backend_pipeline.communications.whatsapp_alerts import (
+        parse_preference_payload,
+        preference_state,
+    )
+
+    principal = get_current_user()
+    if getattr(principal, "principal_type", None) != "user":
+        return _api_error("account_unavailable", "A signed-in user is required.", 403)
+    update = None
+    if request.method == "PATCH":
+        try:
+            update = parse_preference_payload(request.get_json(silent=True))
+        except ValueError as exc:
+            return _api_error("invalid_preferences", str(exc), 400)
+    with SessionLocal() as session:
+        account_query = session.query(UserAccount).filter_by(
+            id=principal.user_id, tenant_id=principal.tenant_id, status="active",
+        )
+        if update is not None:
+            account_query = account_query.with_for_update()
+        account = account_query.one_or_none()
+        if account is None:
+            return _api_error("account_unavailable", "The account preferences cannot be accessed.", 403)
+        attributes = account.attributes if isinstance(account.attributes, dict) else {}
+        organization_id = principal.organization_id or attributes.get("organization_id")
+        if not isinstance(organization_id, str) or not organization_id:
+            organization_id = None
+        try:
+            result = preference_state(session, account, organization_id, update=update)
+            if update is not None:
+                session.add(ActionAuditEntry(
+                    tenant_id=principal.tenant_id,
+                    actor=principal.user_id,
+                    actor_id=principal.user_id,
+                    actor_type="user",
+                    action="account.whatsapp_preferences.updated",
+                    category="configuration",
+                    outcome="success",
+                    resource_type="user_account",
+                    resource_id=principal.user_id,
+                    details={"organization_id": organization_id, "whatsapp_opt_in": result["whatsapp_opt_in"]},
+                    idempotency_key=f"account-whatsapp:{principal.user_id}:{uuid.uuid4().hex}",
+                ))
+                session.commit()
+        except PermissionError as exc:
+            return _api_error("whatsapp_unavailable", str(exc), 403)
+        except SQLAlchemyError:
+            session.rollback()
+            return _api_error("whatsapp_preferences_unavailable", "Notification preferences could not be saved.", 503)
+        return _api_success(result, 200)
+
+
 @_idempotent_route("/auth/account/activity", methods=["GET"])
 @rate_limit(max_requests_per_minute=30, tokens_per_request=1, endpoint_name="auth_account_activity")
 @require_auth()

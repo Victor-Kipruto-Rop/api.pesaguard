@@ -1242,6 +1242,7 @@ class MpesaConfigurationService:
         environment: str | None = None,
         *,
         organization_id: str | None = None,
+        verified_new_integration_id: str | None = None,
     ) -> bool:
         normalized_shortcode = str(shortcode or "").strip()
         if not tenant_id or not normalized_shortcode or not organization_id:
@@ -1275,7 +1276,9 @@ class MpesaConfigurationService:
             updated = False
             for provider in matching:
                 health = dict(provider.health_details or {})
-                if health.get("callback_status") == "received":
+                if health.get("callback_status") == "received" and not (
+                    verified_new_integration_id and environment == "production" and health.get("degraded_since")
+                ):
                     continue
                 degraded_since = health.get("degraded_since")
                 if isinstance(degraded_since, str):
@@ -1320,6 +1323,17 @@ class MpesaConfigurationService:
                             incident_reference = (
                                 f"{provider.id}:degraded:{degraded_at.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}"
                             )
+                            if (
+                                environment == integration.environment == "production"
+                                and verified_new_integration_id == integration.id
+                                and integration.shortcode == normalized_shortcode
+                            ):
+                                from pesaguard_backend_pipeline.communications.whatsapp_alerts import queue_reconciliation_alerts
+
+                                queue_reconciliation_alerts(
+                                    session, tenant_id=tenant_id, organization_id=organization_id,
+                                    event_id=incident_reference, kind="mpesa_recovered",
+                                )
                             _queue_integration_catalog_email(
                                 session,
                                 tenant_id=tenant_id,

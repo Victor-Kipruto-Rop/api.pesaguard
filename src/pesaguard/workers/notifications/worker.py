@@ -243,7 +243,16 @@ def process_outbox_once(
     use_configured_provider_factory = provider_factory is None
     provider_factory = provider_factory or build_sms_provider
     worker_id = worker_id or f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
+    from pesaguard_backend_pipeline.communications.whatsapp_alerts import (
+        deliver_alert, enqueue_email_fallback, replay_pending_receipts,
+    )
+
     reconcile_provider_outcomes(session, limit=25)
+    try:
+        replay_pending_receipts(session)
+    except Exception:
+        session.rollback()
+        logger.warning("Reawap receipt reconciliation did not complete")
     entries = claim_entries(session, worker_id=worker_id, limit=limit)
     if entries:
         session.commit()
@@ -281,6 +290,7 @@ def process_outbox_once(
         session.commit()
         if (
             notification.provider_outcome == "outcome_unknown"
+            and notification.channel != CommunicationChannel.WHATSAPP.value
             and not _can_safely_replay_resend_request(notification)
         ):
             notification.status = transition(notification.status, "dead_letter")
@@ -355,7 +365,7 @@ def process_outbox_once(
                     else:
                         from communications.providers.factory import build_default_provider_for_channel
                         provider = build_default_provider_for_channel(channel)
-                else:
+                elif channel is not CommunicationChannel.WHATSAPP:
                     provider = provider_factory()
                 variables = dict(notification.metadata_json or {})
                 request = NotificationRequest(
@@ -371,7 +381,11 @@ def process_outbox_once(
                     correlation_id=notification.correlation_id,
                     trace_id=notification.trace_id,
                 )
-                result = provider.send(request)
+                result = (
+                    deliver_alert(session, notification, request)
+                    if channel is CommunicationChannel.WHATSAPP
+                    else provider.send(request)
+                )
             latency_ms = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
             notification.provider = result.provider
             notification.provider_message_id = result.provider_message_id
@@ -409,6 +423,18 @@ def process_outbox_once(
             _handle_send_failure(session, notification=notification, entry=entry, attempt=attempt, exc=exc,
                                  worker_id=worker_id, started_at=started_at, publish_events=publish_events,
                                  provider_failures=provider_failures)
+            if (
+                notification.channel == CommunicationChannel.WHATSAPP.value
+                and entry.status == "dead_letter"
+                and not exc.retryable
+                and notification.provider_outcome != "outcome_unknown"
+                and exc.code in {"PROVIDER_REJECTED", "PROVIDER_NOT_CONFIGURED", "INVALID_RECIPIENT"}
+            ):
+                try:
+                    with session.begin_nested():
+                        enqueue_email_fallback(session, notification)
+                except Exception:
+                    logger.warning("Definitive WhatsApp fallback could not be queued")
         except Exception as exc:
             code = str(getattr(exc, "code", "") or "PROVIDER_UNAVAILABLE")
             retryable = bool(getattr(exc, "retryable", True))
@@ -500,11 +526,16 @@ def _handle_send_failure(
         "PROVIDER_RESPONSE_INVALID",
     }
     outcome_unknown = (
-        notification.channel == CommunicationChannel.EMAIL.value
-        and notification.template_id in {
-            "email.secure.verification_reminder",
-            "email.secure.invitation_expiring",
-        }
+        (
+            notification.channel == CommunicationChannel.WHATSAPP.value
+            or (
+                notification.channel == CommunicationChannel.EMAIL.value
+                and notification.template_id in {
+                    "email.secure.verification_reminder",
+                    "email.secure.invitation_expiring",
+                }
+            )
+        )
         and exc.code in uncertain_codes
     )
     first_attempt = notification.first_provider_attempt_at
