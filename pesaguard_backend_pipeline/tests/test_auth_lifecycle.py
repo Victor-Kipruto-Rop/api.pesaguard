@@ -3731,7 +3731,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     monkeypatch.setattr(
         onboarding_queue,
         "enqueue_onboarding_submission",
-        lambda *_args: dict(queue_result),
+        lambda *_args, **_kwargs: dict(queue_result),
     )
     agreement_configs = {
         "PESAGUARD_ONBOARDING_TERMS": ("2026-10-11", "https://www.pesaguard.co.ke/terms"),
@@ -4154,7 +4154,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     assert status_body["completion_percentage"] == 100
     assert status_body["application"]["reference"] == reference
     assert status_body["application"]["status"] == "SUBMITTED"
-    assert status_body["application"]["legacy_status"] == "queued"
+    assert status_body["application"]["legacy_status"] == "submitted"
     assert status_body["application"]["organization_verification_status"] == "SUBMITTED"
 
     with SessionLocal() as session:
@@ -4168,7 +4168,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
             organization_id=organization_id,
             submission_id=persisted.id,
         ).all()
-        assert persisted.status == "queued"
+        assert persisted.status == "submitted"
         assert {acceptance.agreement_id for acceptance in acceptances} == {
             "terms_of_service",
             "privacy_policy",
@@ -4200,7 +4200,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         organization_id,
         submission_id,
     )
-    assert worker_result["status"] == "submitted"
+    assert worker_result["status"] == "revision_managed"
     submitted_status = client.get("/auth/onboarding", headers=headers).get_json()
     assert submitted_status["application"]["status"] == "SUBMITTED"
     assert submitted_status["application"]["legacy_status"] == "submitted"
@@ -4249,7 +4249,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         assert "Your organization’s onboarding has been successfully completed" in notification.message
         assert "Application Details" in notification.message
         assert "Submission Date:" in notification.message
-        assert "Status: Pending Review" in notification.message
+        assert "Status: Submission received" in notification.message
         assert reference in notification.metadata_json["html"]
         assert "View application" in notification.metadata_json["html"]
         assert "https://app.pesaguard.co.ke/applications/submitted" in notification.metadata_json["html"]
@@ -4263,7 +4263,7 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
         organization_id,
         submission_id,
     )
-    assert replay_result["status"] == "submitted"
+    assert replay_result["status"] == "revision_managed"
     with SessionLocal() as session:
         assert session.query(CommunicationNotification).filter_by(
             tenant_id=tenant_id,
@@ -4433,15 +4433,15 @@ def test_onboarding_application_submission_is_persisted_and_tenant_isolated(clie
     assert duplicate_resubmission.status_code == 200
     with SessionLocal() as session:
         persisted = session.query(OnboardingSubmission).filter_by(id=submission_id).one()
-        assert persisted.status == "queued"
-        assert persisted.submitted_at is None
+        assert persisted.status == "submitted"
+        assert persisted.submitted_at is not None
 
     resubmission_result = api_core_jobs.process_onboarding_submission(
         tenant_id,
         organization_id,
         submission_id,
     )
-    assert resubmission_result["status"] == "submitted"
+    assert resubmission_result["status"] == "revision_managed"
     with SessionLocal() as session:
         persisted = session.query(OnboardingSubmission).filter_by(id=submission_id).one()
         assert persisted.onboarding_method == "ASSISTED"
