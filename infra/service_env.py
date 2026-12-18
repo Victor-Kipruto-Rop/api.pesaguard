@@ -89,6 +89,13 @@ EXCLUDED_NAMES = {
     "RESEND_FROM_STATUS",
 }
 
+PHONE_OWNERSHIP_WHATSAPP_NAMES = {
+    "PESAGUARD_REAWAP_PHONE_VERIFICATION_ENABLED",
+    "PESAGUARD_REAWAP_PHONE_VERIFICATION_PRODUCTION_APPROVED",
+    "PESAGUARD_REAWAP_PHONE_NUMBER_ID",
+    "PESAGUARD_REAWAP_PHONE_API_KEY",
+}
+
 BASE_NAMES = {
     "PESAGUARD_ENVIRONMENT",
     "PESAGUARD_CORS_ALLOWED_ORIGINS",
@@ -152,7 +159,9 @@ def service_values(service: str, values: dict[str, str | None]) -> dict[str, str
     selected = {
         name: value
         for name, value in values.items()
-        if value is not None and _is_api_runtime_name(name)
+        if value is not None
+        and _is_api_runtime_name(name)
+        and (service == "dashboard_api" or name not in PHONE_OWNERSHIP_WHATSAPP_NAMES)
     }
 
     if service == "migrate":
