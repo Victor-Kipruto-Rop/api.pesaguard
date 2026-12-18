@@ -6107,6 +6107,12 @@ def _validate_onboarding_data(data: Any) -> Optional[Dict[str, str]]:
 @require_auth()
 def get_onboarding_status():
     """Return the authenticated user's persisted onboarding draft and step."""
+    from pesaguard.modules.onboarding.formal_review import (
+        applicant_delivery_explanation,
+        applicant_status_during_delivery,
+        pending_applicant_submission_delivery,
+    )
+
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
@@ -6154,7 +6160,11 @@ def get_onboarding_status():
             tenant_id=tenant_id,
             organization_id=organization.id,
         ).order_by(OnboardingSubmission.created_at.desc()).first() if organization else None
-        if submission is not None and submission.application_status in {"DRAFT", "INVITED", "IN_PROGRESS"}:
+        delivery = pending_applicant_submission_delivery(session, submission)
+        application_status = applicant_status_during_delivery(
+            submission, delivery, previously_completed=onboarding_completed,
+        ) or (submission.application_status if submission else None)
+        if application_status in {"DRAFT", "INVITED", "IN_PROGRESS"}:
             onboarding_completed = False
         activation_workflow = session.query(OrganizationApproval).filter_by(
             id=submission.activation_workflow_id,
@@ -6176,6 +6186,8 @@ def get_onboarding_status():
         )
         if onboarding_completed:
             current_step = "complete"
+        elif delivery is not None:
+            current_step = "review"
         elif current_step == "reconciliation":
             current_step = "review" if onboarding_data.get("selected_source_ids") else "sources"
         elif current_step == "security":
@@ -6187,7 +6199,9 @@ def get_onboarding_status():
             and str(organization.status or "").strip().lower() == "active"
             and verification_status in {"verified", "not_required"}
         )
-        if submission is not None:
+        if delivery is not None and application_status == "DRAFT":
+            activation_status = "DRAFT"
+        elif submission is not None:
             activation_status = (
                 "ACTIVE"
                 if workspace_is_active
@@ -6227,20 +6241,21 @@ def get_onboarding_status():
             **({
                 "application": {
                     "reference": submission.application_reference,
-                    "status": getattr(submission, "application_status", None) or _canonical_application_status(submission.status),
+                    "status": application_status or _canonical_application_status(submission.status),
                     "legacy_status": submission.status,
+                    "submission_delivery": delivery,
                     "onboarding_method": getattr(submission, "onboarding_method", None) or "SELF_SERVICE",
                     "current_step": getattr(submission, "current_step", None) or "review",
                     "organization_verification_status": getattr(submission, "organization_verification_status", None) or "NOT_STARTED",
                     "provisioning_status": getattr(submission, "provisioning_status", None) or "NOT_STARTED",
                     "integration_status": getattr(submission, "integration_status", None) or "NOT_CONFIGURED",
-                    "customer_status_explanation": getattr(submission, "customer_status_explanation", None),
+                    "customer_status_explanation": applicant_delivery_explanation(delivery) or submission.customer_status_explanation,
                     "customer_reason": decision.customer_reason if decision else None,
                     "reapplication_allowed": bool(decision and decision.reapplication_allowed),
                     "appeal_allowed": bool(decision and decision.appeal_allowed),
                     "appeal_deadline": decision.appeal_deadline.isoformat() if decision and decision.appeal_deadline else None,
                     "workflow_status": activation_workflow.status if activation_workflow else "unavailable",
-                    "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
+                    "submitted_at": submission.submitted_at.isoformat() if not delivery and submission.submitted_at else None,
                     "updated_at": submission.updated_at.isoformat() if submission.updated_at else None,
                     "decision_at": decision.decided_at.isoformat() if decision and decision.decided_at else None,
                     "review_message": (
@@ -7271,6 +7286,8 @@ def get_onboarding_review(organization_id: str):
 @_idempotent_route("/auth/onboarding/submissions", methods=["POST"])
 @require_auth()
 def submit_onboarding_application():
+    from pesaguard.modules.onboarding.formal_review import applicant_delivery_explanation, pending_applicant_submission_delivery
+
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
@@ -7392,6 +7409,14 @@ def submit_onboarding_application():
                     not in {"DRAFT", "INVITED", "IN_PROGRESS"}
                     and existing.status not in {"queue_failed", "needs_information"}
                 ):
+                    pending_delivery = pending_applicant_submission_delivery(session, existing)
+                    if pending_delivery is not None:
+                        return _api_error(
+                            "application_submission_pending",
+                            applicant_delivery_explanation(pending_delivery),
+                            409,
+                            {"application_reference": existing.application_reference},
+                        )
                     return jsonify({
                         "application_reference": existing.application_reference,
                         "status": getattr(existing, "application_status", None) or _canonical_application_status(existing.status),
@@ -8080,6 +8105,12 @@ def submit_onboarding_application():
 @_idempotent_route("/auth/onboarding/submission/<application_reference>", methods=["GET"])
 @require_auth()
 def get_onboarding_submission(application_reference: str):
+    from pesaguard.modules.onboarding.formal_review import (
+        applicant_delivery_explanation,
+        applicant_status_during_delivery,
+        pending_applicant_submission_delivery,
+    )
+
     principal = getattr(g, "user", None)
     user_id = str(getattr(principal, "user_id", "") or "").strip()
     tenant_id = str(getattr(principal, "tenant_id", "default") or "default").strip() or "default"
@@ -8130,7 +8161,13 @@ def get_onboarding_submission(application_reference: str):
             OnboardingInformationRequest.requested_at.asc(),
             OnboardingInformationRequest.id.asc(),
         ).all()
-        is_rejected = submission.application_status == "REJECTED"
+        delivery = pending_applicant_submission_delivery(session, submission)
+        application_status = applicant_status_during_delivery(
+            submission,
+            delivery,
+            previously_completed=(account.attributes or {}).get("onboarding_completed") is True,
+        ) or submission.application_status
+        is_rejected = application_status == "REJECTED"
         rejection_reason = None
         if is_rejected:
             rejection_reason = submission.customer_status_explanation
@@ -8145,16 +8182,17 @@ def get_onboarding_submission(application_reference: str):
             appeal_deadline = appeal_deadline.replace(tzinfo=timezone.utc)
         return jsonify({
             "application_reference": submission.application_reference,
-            "status": getattr(submission, "application_status", None) or _canonical_application_status(submission.status),
+            "status": application_status or _canonical_application_status(submission.status),
             "legacy_status": submission.status,
+            "submission_delivery": delivery,
             "onboarding_method": getattr(submission, "onboarding_method", None) or "SELF_SERVICE",
             "current_step": getattr(submission, "current_step", None) or "review",
             "organization_verification_status": getattr(submission, "organization_verification_status", None) or "NOT_STARTED",
             "provisioning_status": getattr(submission, "provisioning_status", None) or "NOT_STARTED",
             "integration_status": getattr(submission, "integration_status", None) or "NOT_CONFIGURED",
-            "customer_status_explanation": getattr(submission, "customer_status_explanation", None),
+            "customer_status_explanation": applicant_delivery_explanation(delivery) or submission.customer_status_explanation,
             "workflow_status": workflow.status if workflow else "unavailable",
-            "submitted_at": submission.submitted_at.isoformat() if submission.submitted_at else None,
+            "submitted_at": submission.submitted_at.isoformat() if not delivery and submission.submitted_at else None,
             "updated_at": submission.updated_at.isoformat() if submission.updated_at else None,
             "decision_at": decision.decided_at.isoformat() if decision and decision.decided_at else None,
             "customer_reason": str(rejection_reason or "")[:2000] or None,
@@ -9638,7 +9676,15 @@ def save_onboarding_progress():
                     tenant_id=tenant_id,
                     organization_id=organization_id,
                 ).with_for_update().first() if organization_id else None
-                if correction_submission is None or correction_submission.status != "needs_information":
+                correction_retry = (
+                    correction_submission is not None
+                    and correction_submission.status == "queue_failed"
+                    and isinstance(correction_submission.metadata_json, dict)
+                    and correction_submission.metadata_json.get("queue_failure_from_action_required") is True
+                )
+                if correction_submission is None or (
+                    correction_submission.status != "needs_information" and not correction_retry
+                ):
                     return _api_error("onboarding_already_completed", "Workspace setup is already complete.", 409)
             display_name = account.username
             identity = session.get(UserIdentity, account.id)

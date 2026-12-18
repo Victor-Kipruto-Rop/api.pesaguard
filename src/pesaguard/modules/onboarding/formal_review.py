@@ -80,3 +80,52 @@ def organization_has_current_formal_application(tenant_id, organization_id):
         )
         .exists()
     )
+
+
+# The applicant and the reviewer use the same acceptance boundary. Legacy
+# projects may have a canonical SUBMITTED value before their RQ acknowledgement.
+def pending_applicant_submission_delivery(session, submission):
+    """Return the unresolved delivery phase for an apparently submitted row."""
+    if submission is None or submission.application_status != "SUBMITTED":
+        return None
+    if str(submission.status or "").lower() == "queue_failed":
+        return "QUEUE_FAILED"
+    latest_status = (
+        select(OnboardingSubmissionRevision.status)
+        .where(
+            OnboardingSubmissionRevision.submission_id == submission.id,
+            OnboardingSubmissionRevision.tenant_id == submission.tenant_id,
+            OnboardingSubmissionRevision.organization_id == submission.organization_id,
+        )
+        .order_by(OnboardingSubmissionRevision.revision_number.desc(), OnboardingSubmissionRevision.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    accepted, revision_status = session.execute(
+        select(formal_review_eligible(), latest_status).where(
+            OnboardingSubmission.id == submission.id,
+            OnboardingSubmission.tenant_id == submission.tenant_id,
+            OnboardingSubmission.organization_id == submission.organization_id,
+        )
+    ).one()
+    if accepted:
+        return None
+    return "QUEUE_FAILED" if revision_status == "QUEUE_FAILED" else "QUEUING"
+
+
+def applicant_status_during_delivery(submission, delivery, *, previously_completed=False):
+    """Keep corrections in the correction flow and first submissions on Review."""
+    if delivery is None:
+        return None
+    metadata = submission.metadata_json if isinstance(submission.metadata_json, dict) else {}
+    if previously_completed or metadata.get("queue_failure_from_action_required") is True:
+        return "ACTION_REQUIRED"
+    return "DRAFT"
+
+
+def applicant_delivery_explanation(delivery):
+    if delivery == "QUEUE_FAILED":
+        return "Your application is saved, but was not sent for review. Return to Review & Submission to retry."
+    if delivery == "QUEUING":
+        return "Your application is saved. We are confirming delivery to the review queue; review has not started."
+    return None
