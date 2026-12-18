@@ -22,12 +22,12 @@ from .providers.factory import build_resend_email_provider, build_smtp_email_pro
 from .urls import app_url, is_url_for, public_url
 
 if TYPE_CHECKING:
-    from pesaguard_backend_pipeline.email_branding import render_branded_email
+    from pesaguard_backend_pipeline.email_branding import render_branded_email, render_email_action
 else:
     try:
-        from ..email_branding import render_branded_email
+        from ..email_branding import render_branded_email, render_email_action
     except ImportError:
-        from email_branding import render_branded_email
+        from email_branding import render_branded_email, render_email_action
 
 logger = logging.getLogger("pesaguard.communications.mailer")
 
@@ -510,16 +510,7 @@ def _account_security_url() -> str:
 
 
 def _email_action_button(label: str, url: str) -> str:
-    safe_label = html.escape(label, quote=True)
-    safe_url = html.escape(url, quote=True)
-    return (
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        f'text-decoration:none;">{safe_label}</a></td></tr></table>'
-    )
+    return render_email_action(label, url)
 
 
 def _safe_policy_url(value: str) -> str:
@@ -614,7 +605,6 @@ def render_application_submission_confirmation(
     reference_safe = html.escape(application_reference, quote=True)
     date_safe = html.escape(submission_date, quote=True)
     status_safe = html.escape(status_label, quote=True)
-    tracking_safe = html.escape(tracking_url, quote=True)
 
     rows = (
         ("Organization", organization_safe),
@@ -671,15 +661,7 @@ def render_application_submission_confirmation(
         'M-Pesa configuration</td><td align="right" style="padding:11px 14px;color:#173a2a;'
         'font-size:13px;line-height:1.5;font-weight:700;">'
         f"{'Configured' if is_configured else 'Not configured'}</td></tr></table>"
-        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
-        'style="width:100%;"><tr><td align="center" style="padding:26px 0;">'
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="width:100%;max-width:320px;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:8px;">'
-        f'<a href="{tracking_safe}" aria-label="Track application progress for {reference_safe}" '
-        'style="display:block;padding:15px 20px;color:#ffffff;font-family:Arial,Helvetica,sans-serif;'
-        'font-size:15px;line-height:20px;font-weight:700;text-decoration:none;">'
-        "Track Application Progress</a></td></tr></table></td></tr></table>"
+        f"{render_email_action('Track Application Progress', tracking_url, accessible_label=f'Track application progress for {application_reference}')}"
         '<h2 style="margin:8px 0 4px;color:#173a2a;font-size:18px;line-height:1.4;">What happens next?</h2>'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         f'style="width:100%;border-collapse:collapse;">{next_steps_html}</table>'
@@ -1100,7 +1082,7 @@ def _verification_email_content(code: str, expires_in_minutes: int, title: str) 
         "setting up your PesaGuard workspace.\n\n"
         f"Your verification code: {code}\n\n"
         f"This code expires in {expires_in_minutes} minutes.\n\n"
-        "If you did not request this code, you can safely ignore this email—never share your "
+        "If you did not request this code, you can safely ignore this email. For your security, never share your "
         "verification code with anyone.\n\n"
         "Questions? Contact support@pesaguard.co.ke.\n\n"
         "© PesaGuard. All rights reserved."
@@ -1120,7 +1102,7 @@ def _verification_email_content(code: str, expires_in_minutes: int, title: str) 
         f'<p style="margin:18px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         f"This code expires in {expires_in_minutes} minutes.</p>"
         '<p style="margin:14px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
-        "If you did not request this code, you can safely ignore this email—never share your "
+        "If you did not request this code, you can safely ignore this email. For your security, never share your "
         "verification code with anyone.</p>",
         preheader="Your PesaGuard email verification code.",
         eyebrow="Email Verification",
@@ -1293,12 +1275,7 @@ def send_password_reset_email(
     markup = _layout(
         "Reset your password",
         '<p>If you requested a password reset for a PesaGuard account, use the button below.</p>'
-        '<table role="presentation" cellspacing="0" cellpadding="0"><tr>'
-        '<td align="center" bgcolor="#145c3d" style="background-color:#145c3d;border-radius:7px">'
-        f'<a href="{escaped_url}" style="display:inline-block;padding:13px 20px;'
-        'border-radius:7px;background-color:#145c3d;color:#ffffff;font-family:Arial,Helvetica,sans-serif;'
-        'font-size:14px;line-height:1.2;font-weight:700;text-decoration:none">Reset your password</a>'
-        "</td></tr></table>"
+        f"{render_email_action('Reset your password', safe_reset_url)}"
         f'<p style="margin:20px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         f"This link expires in {expires_in_minutes} minutes and can only be used once.</p>"
         '<p style="margin:12px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
@@ -1394,7 +1371,6 @@ def send_welcome_onboarding_email(
     recipient_name = _plain_label(full_name or first_name or "there") or "there"
     safe_name = html.escape(recipient_name, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url)
-    safe_url = html.escape(workspace_url, quote=True)
     subject = "Welcome to PesaGuard"
     steps = (
         ("Organization Profile", "Add your organization details."),
@@ -1435,16 +1411,10 @@ def send_welcome_onboarding_email(
         "What you can do next</p>"
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         f'style="width:100%;border-collapse:collapse;">{html_steps}</table>'
-        '<p style="margin:7px 0 22px;color:#40584b;font-size:14px;line-height:1.6;">'
+        '<p style="margin:7px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         "After activation, reconcile M-Pesa payments in KES, with payment times shown in "
         "Africa/Nairobi.</p>"
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;line-height:1.2;'
-        'text-decoration:none;">Continue workspace setup</a>'
-        '</td></tr></table>'
+        f"{render_email_action('Continue workspace setup', workspace_url)}"
         '<p style="margin:20px 0 0;color:#52635a;font-size:12px;line-height:1.6;">'
         "For your security, never share your password or verification code with anyone.</p>",
         preheader="Your PesaGuard workspace is ready for setup.",
@@ -1655,9 +1625,9 @@ def queue_account_email_changed_email(
     markup = _layout(
         heading,
         body
-        + f'<p>If you did not make this change, <a href="{html.escape(app_url("/forgot-password"), quote=True)}">'
-        "reset your password</a> and contact "
-        '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a> immediately.</p>',
+        + '<p>If you did not make this change, reset your password and contact '
+        '<a href="mailto:support@pesaguard.co.ke">PesaGuard support</a> immediately.</p>'
+        + render_email_action("Reset your password", app_url("/forgot-password")),
         preheader="Your PesaGuard account email was changed.",
         eyebrow="Account Security",
     )
@@ -1787,7 +1757,6 @@ def send_org_verification_status_email(
     safe_name = html.escape(organization_name, quote=True)
     _safe_workspace_url(dashboard_url or app_url("/onboarding"))
     workspace_url = app_url("/onboarding/status" if status_key == "VERIFIED" else "/onboarding/documents")
-    safe_url = html.escape(workspace_url, quote=True)
     subject = f"PesaGuard organization verification: {display_status}"
     text = f"Verification for {organization_name} {display_status}. {next_step} Open your workspace: {workspace_url}"
     markup = _layout(
@@ -1872,12 +1841,7 @@ def send_team_invite_email(
         + f"as <strong>{safe_role}</strong>.</p>"
         + f"<p><strong>Invited email:</strong> {safe_email}</p>"
         + f"<p><strong>Role access:</strong> {safe_role_description}</p>"
-        + '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        + 'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        + 'style="background-color:#145c3d;border-radius:7px;">'
-        + f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        + 'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        + 'text-decoration:none;">Accept invitation</a></td></tr></table>'
+        + render_email_action("Accept invitation", safe_invite_url)
         + f'<p style="margin:18px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         + f"<strong>What to do next</strong><br>"
         + f"1. Accept this invitation within {expires_in_days} days.<br>"
@@ -1929,7 +1893,6 @@ def send_team_invitation_expiring_email(
     safe_workspace = html.escape(workspace_name, quote=True)
     safe_inviter = html.escape(inviter_name, quote=True)
     safe_role = html.escape(role, quote=True)
-    safe_url = html.escape(safe_invite_url, quote=True)
     safe_expiry = html.escape(expiry)
     subject = f"Reminder: your invitation to {workspace_name} is expiring"
     text = (
@@ -1941,7 +1904,7 @@ def send_team_invitation_expiring_email(
         f"<p>{safe_inviter} invited you to join <strong>{safe_workspace}</strong> "
         f"on PesaGuard as <strong>{safe_role}</strong>.</p>"
         f"<p>This invitation expires at {safe_expiry}.</p>"
-        '<p><a href="' + safe_url + '" style="color:#145c3d;font-weight:700;">Accept invitation</a></p>',
+        f"{render_email_action('Accept invitation', safe_invite_url)}",
         preheader=f"Your invitation to {workspace_name} is expiring soon.",
         eyebrow="Team Invitation",
     )
@@ -2006,7 +1969,6 @@ def send_onboarding_saved_reminder_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/onboarding")
-    safe_url = html.escape(workspace_url, quote=True)
     subject = "Continue setting up your PesaGuard workspace"
     text = (
         f"Your setup progress for {workspace_name} was saved. Continue onboarding when you are ready: "
@@ -2017,7 +1979,7 @@ def send_onboarding_saved_reminder_email(
         f'<p>Your setup progress for <strong>{safe_name}</strong> is saved.</p>'
         '<p>Continue when you are ready. You can review your organization profile, verification, '
         "M-Pesa source, reconciliation rules, and access settings as you complete setup.</p>"
-        f'<p><a href="{safe_url}" style="color:#145c3d;font-weight:700;">Continue workspace setup</a></p>',
+        f"{render_email_action('Continue workspace setup', workspace_url)}",
         preheader="Your PesaGuard onboarding progress is saved.",
         eyebrow="Onboarding Reminder",
     )
@@ -2042,7 +2004,6 @@ def send_workspace_activated_email(
     workspace_name = _plain_label(workspace_name)
     safe_name = html.escape(workspace_name, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/dashboard", fallback_path="/dashboard")
-    safe_url = html.escape(workspace_url, quote=True)
     subject = "Your PesaGuard workspace is active"
     text = (
         f"{workspace_name} is active and ready for M-Pesa reconciliation in KES, with payment times "
@@ -2058,12 +2019,7 @@ def send_workspace_activated_email(
         "<p>The dashboard's <strong>Get set up</strong> checklist tracks your organization profile, "
         "preferences, team access, integration, imports, and first reconciliation. These setup "
         "steps do not block workspace access.</p>"
-        '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-        'style="border-collapse:collapse;"><tr><td align="center" bgcolor="#145c3d" '
-        'style="background-color:#145c3d;border-radius:7px;">'
-        f'<a href="{safe_url}" style="display:inline-block;padding:13px 20px;color:#ffffff;'
-        'font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
-        'text-decoration:none;">Open your workspace progress</a></td></tr></table>',
+        f"{render_email_action('Open your workspace progress', workspace_url)}",
         preheader="Your workspace is active and ready for M-Pesa reconciliation.",
         eyebrow="Workspace Activated",
     )
@@ -2153,7 +2109,6 @@ def send_mpesa_source_alert_email(
     safe_name = html.escape(workspace_name, quote=True)
     safe_source = html.escape(source_type, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url or "https://app.pesaguard.co.ke/integrations", fallback_path="/integrations")
-    safe_url = html.escape(workspace_url, quote=True)
     subject = "Your PesaGuard M-Pesa source needs attention"
     text = (
         f"{issue_copy} Review the {source_type} source for {workspace_name} in your workspace: "
@@ -2163,7 +2118,7 @@ def send_mpesa_source_alert_email(
         "Your M-Pesa source needs attention",
         f"<p>{html.escape(issue_copy)} Review the <strong>{safe_source}</strong> source for "
         f"<strong>{safe_name}</strong> in your workspace.</p>"
-        f'<p><a href="{safe_url}" style="color:#145c3d;font-weight:700;">Review your M-Pesa source</a></p>',
+        f"{render_email_action('Review your M-Pesa source', workspace_url)}",
         preheader="Review an M-Pesa source in your PesaGuard workspace.",
         eyebrow="M-Pesa Source",
     )
@@ -2199,7 +2154,6 @@ def send_reconciliation_digest_email(
     safe_name = html.escape(workspace_name, quote=True)
     safe_period = html.escape(period_label, quote=True)
     workspace_url = _safe_workspace_url(dashboard_url, fallback_path="/reconciliation")
-    safe_url = html.escape(workspace_url, quote=True)
     subject = f"Your PesaGuard reconciliation summary for {period_label}"
     text = (
         f"Reconciliation summary for {workspace_name}, {period_label}:\n"
@@ -2220,7 +2174,7 @@ def send_reconciliation_digest_email(
         f'<td align="right" style="padding:10px 12px;color:#173a2a;font-weight:700;">{exception_count}</td></tr></table>'
         '<p style="margin:16px 0 0;color:#40584b;font-size:14px;line-height:1.6;">'
         "The workspace uses KES, and payment times are shown in Africa/Nairobi.</p>"
-        f'<p><a href="{safe_url}" style="color:#145c3d;font-weight:700;">Review reconciliation</a></p>',
+        f"{render_email_action('Review reconciliation', workspace_url)}",
         preheader=f"Reconciliation summary for {period_label}.",
         eyebrow="Reconciliation Summary",
     )

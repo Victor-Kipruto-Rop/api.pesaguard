@@ -208,6 +208,7 @@ def test_catalog_templates_render_light_html_plain_text_and_support_reply_to(mon
     assert "support@pesaguard.co.ke" in text
     assert re.search(r"© \d{4} PesaGuard\. All rights reserved\.", text)
     assert "PesaGuard" in text
+    assert "\u2014" not in text + markup
     assert "background-color:#12372b" not in markup.lower()
     assert "#0b0f14" not in markup.lower()
     assert "#121212" not in markup.lower()
@@ -365,6 +366,8 @@ def test_notification_catalog_uses_per_template_design_for_all_events():
                 assert "127.0.0.1" not in destination
             else:
                 assert destination.startswith("mailto:")
+        assert rendered.html.count('data-pesaguard-email-cta="1"') == 1
+        assert '\u2014' not in rendered.subject + rendered.text + rendered.html
         assert spec.cta in rendered.text
         expected_greeting = (
             "Hello Super Admin"
@@ -856,5 +859,5 @@ def test_catalog_test_sends_have_visible_test_markers():
         test_mode=True,
     )
     assert rendered.subject.startswith("[TEST] ")
-    assert "PREVIEW EMAIL — SYNTHETIC DATA" in rendered.text
+    assert "PREVIEW EMAIL: SYNTHETIC DATA" in rendered.text
     assert "<strong>Design preview.</strong>" in rendered.html

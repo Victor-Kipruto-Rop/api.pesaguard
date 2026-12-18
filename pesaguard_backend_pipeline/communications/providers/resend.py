@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 import requests
 
 try:
-    from pesaguard_backend_pipeline.email_branding import ensure_branded_email_html, render_branded_email
+    from pesaguard_backend_pipeline.email_branding import ensure_branded_email_html, render_branded_email, render_email_action
 except ImportError:
-    from email_branding import ensure_branded_email_html, render_branded_email
+    from email_branding import ensure_branded_email_html, render_branded_email, render_email_action
 
 from ..core.enums import CommunicationChannel
 from ..core.exceptions import PermanentCommunicationError, TransientCommunicationError
@@ -117,12 +117,8 @@ class ResendEmailProvider(ProviderAdapter):
             host = (parsed_action.hostname or "").lower()
             allowed_host = host == "pesaguard.co.ke" or host.endswith(".pesaguard.co.ke")
             if parsed_action.scheme == "https" and allowed_host and not parsed_action.username and not parsed_action.password:
-                label = html.escape(str(variables.get("action_label") or "Open PesaGuard"))
-                action = (
-                    '<p style="margin:28px 0 0"><a href="' + html.escape(action_url, quote=True)
-                    + '" style="display:inline-block;background:#16865b;color:#fff;text-decoration:none;'
-                    + 'padding:12px 18px;border-radius:8px;font-weight:600">' + label + "</a></p>"
-                )
+                label = str(variables.get("action_label") or "Open PesaGuard")
+                action = render_email_action(label, action_url)
         content = (
             '<div style="font-size:15px;line-height:1.7;color:#405047;">'
             + safe_message + "</div>" + action

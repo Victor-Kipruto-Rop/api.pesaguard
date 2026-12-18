@@ -7,11 +7,11 @@ import re
 from typing import Sequence
 
 try:
-    from ..email_branding import render_branded_email
+    from ..email_branding import render_branded_email, render_email_action
     from .email_design_tokens import EMAIL_DESIGN_TOKENS
     from .urls import public_url
 except ImportError:
-    from email_branding import render_branded_email
+    from email_branding import render_branded_email, render_email_action
     from communications.email_design_tokens import EMAIL_DESIGN_TOKENS
     from communications.urls import public_url
 
@@ -23,9 +23,10 @@ except ImportError:
 _INK = "#1B2A1F"
 _MUTED = "#52665D"
 _BORDER = "#DCE8DD"
-_SURFACE = "#FFFFFF"
+_SURFACE = EMAIL_DESIGN_TOKENS["paper"]
 _BACKGROUND = "#F6FAF5"
-_SOFT = "#EDF3EC"
+_SOFT = EMAIL_DESIGN_TOKENS["paper_sunken"]
+_GLASS = EMAIL_DESIGN_TOKENS["glass_gradient"]
 _FOREST = "#0B5D3B"
 _PRIMARY = "#2CB34A"
 _AMBER = "#9A5B0A"
@@ -1428,7 +1429,7 @@ def _render_plain_content(
 
     if test_mode:
         output.extend((
-            "PREVIEW EMAIL — SYNTHETIC DATA",
+            "PREVIEW EMAIL: SYNTHETIC DATA",
             "Synthetic data only. This is not a real account event.",
             "",
         ))
@@ -1643,7 +1644,7 @@ def _render_group(
     if style == "card":
         return (
             f'<div style="margin:15px 0;padding:13px 16px;'
-            f'background:#F7F9F8;border:1px solid #E1E8E3;border-radius:8px;">'
+            f'background-color:{_SURFACE};background-image:{_GLASS};border:1px solid {_BORDER};border-radius:14px;">'
             f'<h2 style="margin:0 0 8px;color:{accent};font-size:14px;'
             f'line-height:1.4;">{_esc(title)}</h2>'
             f'{_render_rows(entries)}</div>'
@@ -1678,8 +1679,8 @@ def _render_hero(
     wash: str,
 ) -> str:
     return (
-        f'<div style="padding:19px 20px;background:{wash};'
-        f'border-left:4px solid {accent};">'
+        f'<div style="padding:19px 20px;background-color:{wash};background-image:{_GLASS};'
+        f'border:1px solid {_BORDER};border-left:4px solid {accent};border-radius:14px;">'
         f'<div style="color:{accent};font-size:12px;font-weight:700;">'
         f'{_esc(eyebrow)}</div>'
         f'<h2 style="margin:7px 0 0;color:{_INK};font-size:21px;'
@@ -2264,14 +2265,7 @@ def _render_composition(
         else ""
     )
 
-    cta = (
-        f'<div style="margin:21px 0 0;">'
-        f'<a href="{_esc(action_url)}" '
-        f'style="display:inline-block;padding:12px 18px;'
-        f'background:{_FOREST};border-radius:6px;color:#FFFFFF;'
-        f'font-size:14px;font-weight:700;line-height:1.25;'
-        f'text-decoration:none;">{_esc(cta_label)}</a></div>'
-    )
+    cta = render_email_action(cta_label, action_url)
 
     submission_signoff = (
         '<p style="margin:18px 0 0;color:#40584B;font-size:14px;'
