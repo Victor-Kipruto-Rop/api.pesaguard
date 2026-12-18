@@ -36,6 +36,7 @@ from pesaguard_backend_pipeline.models import (
 from pesaguard.modules.identity.auth_rbac import AuthRBAC
 from pesaguard.modules.identity.tenant_bootstrap import new_account_tenant_id
 from pesaguard.core.config.environment import runtime_environment
+from pesaguard.modules.onboarding.registration_number import registration_number_error
 from pesaguard.modules.onboarding.workflow_routes import (
     _email,
     _event,
@@ -332,7 +333,11 @@ def _validate_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, d
         errors["department"] = "Enter a department or team of 120 characters or fewer."
     if not organization_name:
         errors["organization_name"] = "Enter your organization name."
-    if not registration_number and (unified_access or request_type in {"assisted_onboarding", "membership_access"}):
+    if unified_access:
+        registration_error = registration_number_error(payload.get("registration_number"), country)
+        if registration_error:
+            errors["registration_number"] = registration_error
+    elif not registration_number and request_type in {"assisted_onboarding", "membership_access"}:
         errors["registration_number"] = "Enter your registration number."
     if not organization_type and request_type != "membership_access":
         errors["organization_type"] = "Choose your organization type."
