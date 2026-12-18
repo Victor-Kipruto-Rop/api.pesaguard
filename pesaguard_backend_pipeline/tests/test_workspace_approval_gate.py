@@ -50,6 +50,7 @@ def workspace(monkeypatch):
     monkeypatch.setattr(routes, "_principal", lambda: principal)
     monkeypatch.setattr(routes, "_tenant_id", lambda _: tenant_id)
     monkeypatch.setattr(routes, "_user_id", lambda _: user_id)
+    monkeypatch.setattr(routes, "pending_applicant_submission_delivery", lambda *_args: None)
     app = Flask(__name__)
 
     def result():
