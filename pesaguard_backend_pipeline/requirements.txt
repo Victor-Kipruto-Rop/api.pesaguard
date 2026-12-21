@@ -57,7 +57,7 @@ opentelemetry-sdk==1.45.3
 opentelemetry-exporter-otlp-proto-grpc==1.45.3
 opentelemetry-exporter-otlp-proto-http==1.45.3
 # Framework and client instrumentation (0.66b3 aligns with OTel 1.45.3).
-opentelemetry-instrumentation-fastapi==0.66b3
+opentelemetry-instrumentation-fastapi==0.67b2
 opentelemetry-instrumentation-flask==0.66b3
 opentelemetry-instrumentation-sqlalchemy==0.66b3
 opentelemetry-instrumentation-redis==0.66b3
