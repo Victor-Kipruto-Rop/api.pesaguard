@@ -33,7 +33,7 @@ rq==2.12.0
 
 # Environment, Configuration & Serialization
 python-dotenv==1.2.2
-PyYAML==6.0.2
+PyYAML==6.0.5
 jsonschema==4.23.0
 
 # HTTP Networking & Security
