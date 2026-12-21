@@ -61,7 +61,7 @@ opentelemetry-instrumentation-fastapi==0.66b3
 opentelemetry-instrumentation-flask==0.66b3
 opentelemetry-instrumentation-sqlalchemy==0.66b3
 opentelemetry-instrumentation-redis==0.66b3
-opentelemetry-instrumentation-kafka-python==0.66b3
+opentelemetry-instrumentation-kafka-python==0.67b2
 opentelemetry-instrumentation-requests==0.66b3
 opentelemetry-instrumentation-httpx==0.66b3
 
