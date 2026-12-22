@@ -22,6 +22,16 @@ from sqlalchemy import (
 from pesaguard.infrastructure.database.base import Base
 
 
+class DeveloperWaitlistEntry(Base):
+    """Opt-in to receive a Developer Platform early-access invitation."""
+
+    __tablename__ = "developer_waitlist_entries"
+
+    email = Column(String(254), primary_key=True)
+    consent_version = Column(String(32), nullable=False)
+    joined_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 class PublicContactEnquiry(Base):
     """Public website contact requests and their delivery state."""
 

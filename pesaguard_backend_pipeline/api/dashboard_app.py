@@ -145,6 +145,7 @@ from mpesa_operation_service import MpesaOperationService
 from mpesa_operation_webhooks import create_mpesa_operation_webhook_blueprint
 from mpesa_stk_service import MpesaStkService
 from shared.daraja.auth_client import DarajaAuthClient
+from pesaguard.modules.support.developer_waitlist import WAITLIST_PATH, create_developer_waitlist_blueprint
 from pesaguard.modules.support.public_contact import create_public_contact_blueprint
 from pesaguard.modules.support.public_contact_admin import (
     create_public_contact_admin_blueprint,
@@ -288,6 +289,7 @@ def _cors_origin_allowed(origin: str | None, path: str) -> bool:
     if origin in _cors_allowed_origins():
         return True
     if origin == "https://www.pesaguard.co.ke" and path in {
+        WAITLIST_PATH,
         "/contact",
         "/public/contact",
         "/sales/enquiries",
@@ -840,6 +842,7 @@ app.register_blueprint(
     create_public_status_blueprint(SessionLocal, lambda: build_health_payload())
 )
 app.register_blueprint(create_public_contact_blueprint(SessionLocal))
+app.register_blueprint(create_developer_waitlist_blueprint(SessionLocal))
 app.register_blueprint(create_public_sales_support_blueprint(SessionLocal))
 app.register_blueprint(create_public_request_tracking_blueprint(SessionLocal))
 app.register_blueprint(create_public_contact_webhook_blueprint(SessionLocal))
@@ -2986,7 +2989,8 @@ def enforce_api_security():
     is_webhook_request = (
         request.path in {"/webhook", "/webhook/", "/webhook/mpesa/confirmation", "/webhook/mpesa/validation"}
         or request.path.startswith("/webhook/")
-        or is_signed_communications_webhook_request
+        or (request.method == "POST" and request.path == WAITLIST_PATH)
+            or is_signed_communications_webhook_request
     )
     is_import_upload = request.method == "POST" and request.path == "/api/v1/imports"
     body_limit = (
