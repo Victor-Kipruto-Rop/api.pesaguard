@@ -1,4 +1,4 @@
-"""Read-only, platform-authorized API resources for the Super Admin console."""
+"""Platform-authorized API resources for the Super Admin console."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 from .analytics import processing_metrics, transaction_summary
@@ -142,6 +143,34 @@ def get_email_studio_write_session() -> Generator[Session, None, None]:
 AdminPrincipal = Annotated[User, Depends(require_platform_admin)]
 AdminSession = Annotated[Session, Depends(get_admin_session)]
 EmailStudioWriteSession = Annotated[Session, Depends(get_email_studio_write_session)]
+
+
+class DeveloperTicketResolution(BaseModel):
+    note: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.get("/developer/{resource}")
+def admin_developer_directory(
+    resource: str,
+    principal: AdminPrincipal,
+    page: int = Query(default=0, ge=0),
+    pageSize: int = Query(default=25, ge=1, le=100),
+) -> dict:
+    """Read the independent developer service through a short-lived operator token."""
+    from .developer_bridge import read_developer_resource
+
+    return read_developer_resource(principal, resource, page, pageSize)
+
+
+@router.post("/developer/support-tickets/{ticket_id}/resolve")
+def admin_resolve_developer_ticket(
+    ticket_id: str, action: DeveloperTicketResolution, principal: AdminPrincipal,
+) -> dict:
+    """Resolve a developer support request with a recorded operator reason."""
+    from .developer_bridge import resolve_developer_ticket
+
+    return resolve_developer_ticket(principal, ticket_id, action.note, action.reason)
 
 
 @router.get("/mpesa/integrations")
