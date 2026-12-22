@@ -22,6 +22,20 @@ from sqlalchemy import (
 from pesaguard.infrastructure.database.base import Base
 
 
+class FeatureInterestEntry(Base):
+    """Voluntary product-research response, with optional follow-up consent."""
+
+    __tablename__ = "feature_interest_entries"
+    __table_args__ = (Index("ix_feature_interest_feature_created", "feature", "created_at"),)
+
+    request_id = Column(String(36), primary_key=True)
+    feature = Column(String(32), nullable=False)
+    answers = Column(JSON, nullable=False)
+    follow_up_email = Column(String(254))
+    consent_version = Column(String(32))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
 class DeveloperWaitlistEntry(Base):
     """Opt-in to receive a Developer Platform early-access invitation."""
 
