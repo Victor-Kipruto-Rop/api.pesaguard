@@ -1181,11 +1181,21 @@ def create_public_status_blueprint(
         data = event.get("data") if isinstance(event, dict) else None
         if not isinstance(event_type, str) or len(event_type) > 64 or not isinstance(data, dict):
             return jsonify({"error": "invalid_event"}), 400
+        from pesaguard_backend_pipeline.communications.mailer import is_configured_resend_sender
+        from pesaguard_backend_pipeline.communications.webhooks import (
+            _RESEND_EVENT_STATUSES,
+            process_resend_delivery_event,
+        )
+        if event_type not in _RESEND_EVENT_STATUSES:
+            return jsonify({"status": "ignored"}), 200
         provider_email_id = data.get("email_id") or data.get("id")
-        provider_email_id = provider_email_id if isinstance(provider_email_id, str) and len(provider_email_id) <= 128 else None
+        if (not isinstance(provider_email_id, str) or not provider_email_id.strip()
+                or len(provider_email_id) > 128 or len(message_id) > 128):
+            return jsonify({"error": "invalid_event"}), 400
+        provider_email_id = provider_email_id.strip()
         recipients = data.get("to") if isinstance(data.get("to"), list) else []
         recipient = next((item.strip().lower() for item in recipients if isinstance(item, str) and EMAIL_PATTERN.fullmatch(item.strip())), None)
-        occurred = data.get("created_at") or event.get("created_at")
+        occurred = event.get("created_at")
         occurred_at = None
         if isinstance(occurred, str):
             try:
@@ -1196,64 +1206,66 @@ def create_public_status_blueprint(
 
         session = session_factory()
         try:
-            communications_result = {"status": "ignored"}
-            if event_type in {
-                "email.sent", "email.delivered", "email.delivery_delayed",
-                "email.opened", "email.clicked", "email.bounced",
-                "email.complained", "email.failed", "email.suppressed",
-            }:
-                # One verified Resend webhook updates both public-status
-                # subscriptions and the tenant-scoped communications outbox.
-                from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
-                communications_result = process_resend_delivery_event(
-                    session,
-                    provider_event_id=message_id,
-                    event_type=event_type,
-                    payload=event,
-                    raw_body=raw_body,
-                )
-            if session.get(PublicStatusEmailWebhookEvent, message_id) is not None:
-                session.commit()
-                return jsonify({"status": "duplicate", "communications": communications_result["status"]}), 200
-            session.add(PublicStatusEmailWebhookEvent(
+            previous = session.get(PublicStatusEmailWebhookEvent, message_id)
+            if previous is not None and (
+                previous.provider_email_id != provider_email_id or previous.event_type != event_type
+            ):
+                return jsonify({"error": "event_identity_mismatch"}), 409
+
+            # Recipient identity alone is not evidence of which product sent mail.
+            subscriber = session.query(PublicStatusSubscription).filter_by(
+                last_provider_message_id=provider_email_id,
+            ).with_for_update().one_or_none()
+            communications_result = process_resend_delivery_event(
+                session,
                 provider_event_id=message_id,
                 event_type=event_type,
-                provider_email_id=provider_email_id,
-                recipient_hash=_digest(recipient) if recipient else None,
-                occurred_at=occurred_at,
-            ))
-            if provider_email_id and event_type in {"email.complained", "email.bounced", "email.suppressed"}:
+                payload=event,
+                raw_body=raw_body,
+                retain_unmatched=subscriber is None and is_configured_resend_sender(data.get("from")),
+            )
+            outcome = communications_result["status"]
+            if outcome == "ignored" and subscriber is None:
+                return jsonify({"status": "ignored"}), 200
+            if previous is not None and outcome in {"duplicate", "ignored"}:
+                session.commit()
+                return jsonify({"status": "duplicate", "communications": outcome}), 200
+            if previous is None:
+                session.add(PublicStatusEmailWebhookEvent(
+                    provider_event_id=message_id,
+                    event_type=event_type,
+                    provider_email_id=provider_email_id,
+                    recipient_hash=_digest(recipient) if recipient and subscriber is not None else None,
+                    occurred_at=occurred_at,
+                ))
+            if previous is None and subscriber is not None and subscriber.confirmed and event_type in {
+                "email.complained", "email.bounced", "email.suppressed",
+            }:
                 bounce = data.get("bounce") if isinstance(data.get("bounce"), dict) else {}
                 bounce_type = str(data.get("bounce_type") or bounce.get("type") or "").lower()
                 hard_bounce = event_type != "email.bounced" or "hard" in bounce_type or "permanent" in bounce_type
-                if hard_bounce:
-                    subscriber = session.query(PublicStatusSubscription).filter_by(
-                        last_provider_message_id=provider_email_id,
-                        confirmed=True,
-                    ).one_or_none()
-                    if subscriber is None and recipient:
-                        subscriber = session.query(PublicStatusSubscription).filter_by(
-                            email_hash=_digest(recipient),
-                            confirmed=True,
-                        ).one_or_none()
-                    if subscriber is not None:
-                        subscriber.confirmed = False
-                        subscriber.confirmed_at = None
-                        subscriber.confirmation_token_hash = None
-                        subscriber.confirmation_expires_at = None
+                confirmed_at = subscriber.confirmed_at
+                if confirmed_at is not None and confirmed_at.tzinfo is None:
+                    confirmed_at = confirmed_at.replace(tzinfo=timezone.utc)
+                # A replay must never revoke a newer confirmation.
+                current_consent = confirmed_at is None or (occurred_at is not None and occurred_at >= confirmed_at)
+                if hard_bounce and current_consent:
+                    subscriber.confirmed = False
+                    subscriber.confirmed_at = None
+                    subscriber.confirmation_token_hash = None
+                    subscriber.confirmation_expires_at = None
             session.commit()
             if communications_result["status"] == "processed":
                 from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
                 record_webhook_outcome("resend", "success")
             return jsonify({"status": "accepted", "communications": communications_result["status"]}), 200
-        except IntegrityError:
-            session.rollback()
-            return jsonify({"status": "duplicate"}), 200
-        except Exception:
+        except Exception as exc:
+            # A failed constraint may concern any table. A concurrent duplicate
+            # can safely retry and take the committed-identity path above.
             session.rollback()
             from pesaguard.workers.status_webhook_evidence import record_webhook_outcome
             record_webhook_outcome("resend", "failure")
-            current_app.logger.exception("Unable to process verified Resend status webhook.")
+            current_app.logger.error("Resend webhook transaction failed (%s).", type(exc).__name__)
             return jsonify({"error": "webhook_processing_failed"}), 503
         finally:
             session.close()

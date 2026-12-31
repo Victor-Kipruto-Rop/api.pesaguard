@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
+from sqlalchemy import event as sa_event
 from sqlalchemy.orm import Session
 
 from models import EmailNotification
@@ -181,11 +182,8 @@ def replay_webhook_event(session: Session, event_id: str, *, provider: str = "af
         raise ValueError("Reawap receipts are reconciled by the communications worker")
     stored_payload = event.payload or {}
     if event.provider == "resend":
-        resend_data = stored_payload.get("data") if isinstance(stored_payload.get("data"), dict) else {}
-        stored_message_id = _first_string(resend_data, "email_id", "id")
-    else:
-        stored_message_id = _first_string(stored_payload, "messageId", "messageID", "id")
-    if event.provider == "resend":
+        if event.signature_valid != 1 or event.processing_status == "ignored":
+            raise ValueError("Resend event is not eligible for replay")
         return process_resend_delivery_event(
             session,
             provider_event_id=event.provider_event_id,
@@ -193,6 +191,7 @@ def replay_webhook_event(session: Session, event_id: str, *, provider: str = "af
             payload=event.payload,
             raw_body=b"",
         )
+    stored_message_id = _first_string(stored_payload, "messageId", "messageID", "id")
     notification = session.query(CommunicationNotification).filter_by(
         provider=event.provider,
         provider_message_id=stored_message_id,
@@ -335,11 +334,13 @@ def process_resend_delivery_event(
     event_type: str,
     payload: Mapping[str, Any],
     raw_body: bytes,
+    retain_unmatched: bool = True,
 ) -> dict[str, Any]:
     """Persist one verified Resend webhook and update its outbox notification.
 
     The caller must verify the Svix signature against raw_body before invoking
-    this function. Unknown provider message IDs are retained for later replay.
+    this function. On a shared endpoint, retain only known sender candidates
+    until an exact local provider message ID becomes available.
     """
     if not provider_event_id or len(provider_event_id) > 255:
         raise ValueError("Resend webhook event ID is invalid")
@@ -352,13 +353,24 @@ def process_resend_delivery_event(
 
     existing = session.query(CommunicationWebhookEvent).filter_by(
         provider="resend", provider_event_id=provider_event_id, event_type=event_type
-    ).one_or_none()
-    if existing is not None and existing.processing_status == "processed":
-        return {"status": "duplicate", "event_id": existing.id}
+    ).with_for_update().one_or_none()
+    if existing is not None:
+        stored_data = (existing.payload or {}).get("data") or {}
+        if _first_string(stored_data, "email_id", "id") != provider_message_id:
+            raise ValueError("Resend event identity mismatch")
+        if existing.processing_status == "ignored":
+            return {"status": "ignored"}
+        if existing.processing_status == "processed":
+            report = session.query(CommunicationDeliveryReport).filter_by(
+                provider="resend", provider_event_id=provider_event_id, tenant_id=existing.tenant_id
+            ).one_or_none()
+            if report is None or report.status != _RESEND_EVENT_STATUSES[event_type].value:
+                raise ValueError("Processed Resend event has no matching delivery report")
+            return {"status": "duplicate", "event_id": existing.id}
 
     notification = session.query(CommunicationNotification).filter_by(
         provider="resend", provider_message_id=provider_message_id
-    ).one_or_none()
+    ).with_for_update().one_or_none()
     auth_email = None
     if notification is not None:
         audit_id = str((notification.metadata_json or {}).get("email_notification_id") or "")
@@ -371,17 +383,25 @@ def process_resend_delivery_event(
         auth_email = session.query(EmailNotification).filter_by(
             provider="resend",
             provider_message_id=provider_message_id,
-        ).one_or_none()
+        ).with_for_update().one_or_none()
+    owner = notification if notification is not None else auth_email
+    if existing is not None and existing.tenant_id is not None:
+        if owner is None or owner.tenant_id != existing.tenant_id:
+            raise ValueError("Resend event tenant mismatch")
+    if owner is None and not retain_unmatched:
+        return {"status": "ignored"}
     now = datetime.now(timezone.utc)
     event_payload = dict(payload)
+    if owner is None:
+        # Keep enough to reconcile a webhook that raced the sender's commit.
+        # Never store recipients, subjects, URLs or arbitrary tags without a match.
+        event_payload = {"type": event_type, "data": {"email_id": provider_message_id}}
+        if isinstance(payload.get("created_at"), str):
+            event_payload["created_at"] = payload["created_at"][:64]
     if existing is None:
         event = CommunicationWebhookEvent(
             id=f"communication_webhook_{uuid.uuid4().hex}",
-            tenant_id=(
-                notification.tenant_id if notification is not None
-                else auth_email.tenant_id if auth_email is not None
-                else None
-            ),
+            tenant_id=owner.tenant_id if owner is not None else None,
             provider="resend",
             provider_event_id=provider_event_id,
             event_type=event_type,
@@ -397,10 +417,8 @@ def process_resend_delivery_event(
     else:
         event = existing
         event.attempt_count = (event.attempt_count or 0) + 1
-        if notification is not None:
-            event.tenant_id = notification.tenant_id
-        elif auth_email is not None:
-            event.tenant_id = auth_email.tenant_id
+        if owner is not None:
+            event.tenant_id = owner.tenant_id
         event.status = "received"
         event.last_error = None
     if notification is None and auth_email is None:
@@ -511,7 +529,15 @@ def process_resend_delivery_event(
     event.processed_at = now
     session.flush()
     if notification is not None:
-        _publish_status_event(notification, "resend", provider_message_id)
+        # A successful flush can still be rolled back by the public-status
+        # write. Never publish a delivery for a failed or reused transaction.
+        transaction = session.get_transaction()
+
+        @sa_event.listens_for(session, "after_commit", once=True)
+        def publish_committed_receipt(committed_session):
+            if committed_session.get_transaction() is transaction and not committed_session.in_nested_transaction():
+                _publish_status_event(notification, "resend", provider_message_id)
+
         try:
             from pesaguard.infrastructure.observability.metrics import (
                 record_notification_reminder_metric,

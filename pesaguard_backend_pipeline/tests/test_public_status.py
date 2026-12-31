@@ -1457,3 +1457,108 @@ def test_email_delivery_cannot_hide_pending_work(public_status_client, monkeypat
     assert measurement["status"] == "degraded"
     assert measurement["verified"] is True
     assert measurement["source"] == "provider-outbox-outcome"
+
+
+def _signed_resend_receipt(client, monkeypatch, event_type, data, *, event_id="msg_test", occurred=None):
+    key = b"local-only-webhook-fixture"
+    monkeypatch.setenv("RESEND_WEBHOOK_SECRET", "whsec_" + base64.b64encode(key).decode())
+    body = json.dumps({"type": event_type, "created_at": occurred, "data": data}).encode()
+    timestamp = str(int(time.time()))
+    signed = b".".join([event_id.encode(), timestamp.encode(), body])
+    digest = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    return client.post("/webhooks/resend", data=body, headers={
+        "svix-id": event_id, "svix-timestamp": timestamp, "svix-signature": "v1," + digest,
+    })
+
+
+@pytest.mark.parametrize("sender", ["Other <sender@another.example>", "onboarding@resend.dev", None])
+def test_resend_foreign_complaint_cannot_suppress_by_recipient(public_status_client, monkeypatch, sender):
+    client, _, _, factory = public_status_client
+    with factory() as db:
+        db.add(PublicStatusSubscription(
+            id="a" * 32, email="subscriber@example.com", confirmed=True,
+            email_hash=public_status._digest("subscriber@example.com"), last_provider_message_id="local",
+        ))
+        db.commit()
+    response = _signed_resend_receipt(client, monkeypatch, "email.complained", {
+        "email_id": "foreign", "from": sender, "to": ["subscriber@example.com"],
+    })
+    assert response.status_code == 200
+    assert response.get_json() == {"status": "ignored"}
+    with factory() as db:
+        assert db.get(PublicStatusSubscription, "a" * 32).confirmed
+        assert db.query(CommunicationWebhookEvent).count() == 0
+        assert db.query(PublicStatusEmailWebhookEvent).count() == 0
+
+
+def test_resend_old_suppression_preserves_new_consent(public_status_client, monkeypatch):
+    client, _, _, factory = public_status_client
+    now = datetime.now(timezone.utc)
+    with factory() as db:
+        db.add(PublicStatusSubscription(
+            id="a" * 32, email="subscriber@example.com", confirmed=True, confirmed_at=now,
+            email_hash=public_status._digest("subscriber@example.com"), last_provider_message_id="local",
+        ))
+        db.commit()
+    response = _signed_resend_receipt(client, monkeypatch, "email.suppressed", {
+        "email_id": "local", "created_at": (now + timedelta(hours=1)).isoformat(),
+    }, occurred=(now - timedelta(days=1)).isoformat())
+    assert response.status_code == 200
+    with factory() as db:
+        assert db.get(PublicStatusSubscription, "a" * 32).confirmed
+        assert db.query(CommunicationWebhookEvent).count() == 0
+        assert db.query(PublicStatusEmailWebhookEvent).one().occurred_at.date() == (now - timedelta(days=1)).date()
+
+
+def test_resend_minimal_pending_receipt_can_match_late_auth_email(public_status_client, monkeypatch):
+    client, _, _, factory = public_status_client
+    monkeypatch.setenv("RESEND_FROM_EMAIL", "Billing <billing@example.org>")
+    data = {"email_id": "late", "from": "Billing <billing@example.org>", "to": ["person@example.com"],
+            "subject": "Private", "tags": {"secret": "private"}}
+    created = "2026-01-01T00:00:00Z"
+    response = _signed_resend_receipt(client, monkeypatch, "email.delivered", data, occurred=created)
+    assert response.get_json()["communications"] == "pending_review"
+    with factory() as db:
+        event = db.query(CommunicationWebhookEvent).one()
+        assert event.tenant_id is None
+        assert event.payload == {"type": "email.delivered", "data": {"email_id": "late"}, "created_at": created}
+        assert db.query(PublicStatusEmailWebhookEvent).one().recipient_hash is None
+        db.add(EmailNotification(
+            id="auth", tenant_id="tenant-a", recipient_email="person@example.com", report_type="password_reset",
+            subject="Private", status="sent", provider="resend", provider_message_id="late",
+            delivery_status="accepted", correlation_id="late-auth",
+        ))
+        db.commit()
+    for expected in ("processed", "duplicate"):
+        response = _signed_resend_receipt(client, monkeypatch, "email.delivered", data, occurred=created)
+        assert response.get_json()["communications"] == expected
+    with factory() as db:
+        assert db.get(EmailNotification, "auth").delivery_status == "delivered"
+        assert db.query(CommunicationDeliveryReport).count() == 1
+        assert db.query(CommunicationWebhookEvent).one().tenant_id == "tenant-a"
+        db.query(CommunicationDeliveryReport).delete()
+        db.commit()
+    response = _signed_resend_receipt(client, monkeypatch, "email.delivered", data, occurred=created)
+    assert response.status_code == 503
+
+
+def test_resend_failed_commit_requires_retry(public_status_client, monkeypatch, caplog):
+    from sqlalchemy.exc import IntegrityError
+
+    client, _, _, factory = public_status_client
+    monkeypatch.setenv("RESEND_FROM_EMAIL", "status@example.org")
+    data = {"email_id": "local", "from": "status@example.org"}
+
+    def fail_commit(_session):
+        raise IntegrityError("private-sql-marker", {}, Exception("private-error-marker"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(factory.class_, "commit", fail_commit)
+        response = _signed_resend_receipt(client, monkeypatch, "email.sent", data)
+    assert response.status_code == 503
+    assert "private-sql-marker" not in caplog.text and "private-error-marker" not in caplog.text
+    with factory() as db:
+        assert db.query(CommunicationWebhookEvent).count() == db.query(PublicStatusEmailWebhookEvent).count() == 0
+    assert _signed_resend_receipt(client, monkeypatch, "email.sent", data).status_code == 200
+    conflict = _signed_resend_receipt(client, monkeypatch, "email.sent", dict(data, email_id="other"))
+    assert conflict.status_code == 409

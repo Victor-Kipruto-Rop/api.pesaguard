@@ -132,9 +132,9 @@ Never put these values in frontend code, Git, public Cloudflare Pages variables,
 2. Publish the exact SPF and DKIM records Resend provides. Add/align DMARC for the domain after checking existing DNS policy; do not create conflicting SPF records.
 3. Verify the domain in Resend.
 4. Create a server-side API key restricted to sending email.
-5. Configure the runtime variables above in Render. Do not paste secrets into GitHub or this document.
+5. Configure the runtime variables in the active deployment profile. For the VPS, use the [deployment runbook](../../operations/VPS_DEPLOYMENT.md). Keep secrets out of GitHub, tickets and logs.
 6. Register a Resend webhook pointing to `https://api.pesaguard.co.ke/webhooks/resend`.
-7. Subscribe to `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.opened`, `email.clicked`, `email.bounced`, `email.complained`, `email.failed`, and `email.suppressed`.
+7. Isolate the production webhook from unrelated applications before enabling it. Review suppression handling and tracking policy, then subscribe to `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.opened`, `email.clicked`, `email.bounced`, `email.complained`, `email.failed`, and `email.suppressed`.
 8. Copy the webhook signing secret into `RESEND_WEBHOOK_SECRET`.
 
 The existing endpoint verifies Svix headers against the raw request body and rejects stale or invalid signatures. Webhook event IDs are deduplicated. It records public-status subscription events and updates matching tenant communications notifications in the same database transaction.
@@ -199,7 +199,61 @@ The Kafka notification worker applies `NotificationPolicyEngine` before it queue
 - `email.bounced`, `email.complained`, `email.failed`, `email.suppressed` -> terminal failure/suppression state.
 - Duplicate webhook deliveries are acknowledged idempotently.
 - Out-of-order positive events do not regress a later delivered/opened state.
-- Unknown provider message IDs are retained in the communications webhook inbox for investigation/replay.
+- An exact Resend message ID links a notification or authentication email. A status subscription can only be suppressed by its current provider message ID. A recipient address alone cannot establish ownership. An older event cannot revoke a newer confirmation.
+- When a webhook arrives before the sender commits its provider ID, the receiver keeps a minimal pending record for a configured sender. It keeps the event type, email ID, event time when available, and a hash of the original body. It omits the recipient, subject, links and tags. Unknown IDs with an unrecognized or missing sender are acknowledged as ignored without storage. Use a dedicated production team and verify the API sees the worker's configured sender addresses before rollout.
+- A status-only receipt does not create an unmatched tenant notification. Platform operators with communications permissions can review unassigned Resend receipts. Ordinary tenant users cannot list, replay or dismiss them.
+- The handler returns a retryable 503 for failed database transactions. A processed duplicate requires a matching tenant delivery report. A conflict in event identity requires investigation. Status publication follows a successful commit and remains best effort.
+
+## Recovery after webhook disablement
+
+Keep production delivery paused until the cause is understood. Obtain explicit approval before configuration changes, test sends, replays, re-enablement and data repair. Preserve redacted provider attempts and origin logs first.
+
+### Check the origin before changing the webhook
+
+A Cloudflare 522 means Cloudflare timed out reaching the origin. Review [Origin Analytics](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-522/) for the exact path. Compare the assigned host address with proxied DNS privately. On the authorized VPS, use read-only GETs to compare the API, local HTTPS listener and public edge. These checks send no mail and never POST to the receiver.
+
+```bash
+curl --silent --show-error --max-time 15 --output /dev/null --write-out 'API %{http_code}\n' http://127.0.0.1:5001/readyz
+curl --silent --show-error --max-time 20 --output /dev/null --write-out 'Nginx %{http_code}\n' --resolve api.pesaguard.co.ke:443:127.0.0.1 https://api.pesaguard.co.ke/readyz
+curl --silent --show-error --max-time 30 --output /dev/null --write-out 'Edge %{http_code}\n' https://api.pesaguard.co.ke/readyz
+```
+
+For an origin-only CA use its approved trust bundle for the local TLS check. Keep certificate verification enabled. Check public readiness independently from outside the VPS.
+
+| Observation | Next evidence to inspect |
+|---|---|
+| API unavailable or unready | Host power and resource history, container state, PostgreSQL and Redis readiness |
+| API healthy, local HTTPS fails | Listener, certificate chain, Nginx upstream and error log |
+| Both local checks healthy, edge returns 522 | DNS target, origin overrides, provider firewall, Cloudflare source ranges and host packet drops |
+| Edge healthy, signed requests rejected | Exact route and secret, unchanged raw body, Svix headers, time synchronization and transaction errors |
+
+### Reconcile missed receipts without resending messages
+
+1. Include an overlap before the earliest failing event through confirmed recovery. Page through provider history, including successes, failures and the disabled interval. Review sends, suppressions and local pending records separately. Re-enablement alone cannot prove completeness.
+2. Compare the provider event ID with the inbox and report, and the provider email ID with the correct tenant's communication and authentication records. Separate status-only messages and SMTP. Exclude other applications and hold ambiguous matches. With a restricted read-only database role, the following parameterized PostgreSQL query checks one candidate without returning personal content. Bind the Svix event ID as `$1` and the Resend email ID as `$2`.
+
+```sql
+SELECT 'receipt' AS source, tenant_id, processing_status AS state
+FROM communication_webhook_events
+WHERE provider = 'resend' AND provider_event_id = $1
+  AND COALESCE(payload->'data'->>'email_id', payload->'data'->>'id') = $2
+UNION ALL
+SELECT 'report', tenant_id, status FROM communication_delivery_reports
+WHERE provider = 'resend' AND provider_event_id = $1
+UNION ALL
+SELECT 'notification', tenant_id, status FROM communication_notifications
+WHERE provider = 'resend' AND provider_message_id = $2
+UNION ALL
+SELECT 'auth', tenant_id, delivery_status FROM email_notifications
+WHERE provider = 'resend' AND provider_message_id = $2
+UNION ALL
+SELECT 'public-status', NULL, event_type FROM public_status_email_webhook_events
+WHERE provider_event_id = $1 AND provider_email_id = $2;
+```
+
+3. Skip already committed matches. Review complaints, suppressions and hard bounces first. For a verified pending communications receipt with a newly confirmed local owner, use the authorized inbox replay with the **local row ID**. It reprocesses communications only. For a missing, attributable callback use [Resend webhook replay](https://resend.com/docs/webhooks/retries-and-replays) after enabling the healthy endpoint. Never replay an outbound dead letter for delivery reconciliation. Never fabricate a signature or repeat an OTP or onboarding action.
+4. Check one approved canary before small batches. Validate exactly one report and the intended tenant state, including the effects of a duplicate. Record provider event time separately from local processing time. Keep unavailable history unresolved until independently evidenced. Stop on recurrence of 522, 503, signature failure, unexpected pending records, conflicting ownership or duplicate effects. Preserve the last verified checkpoint and use the approved rollback plan.
+
 
 ## Operational verification
 

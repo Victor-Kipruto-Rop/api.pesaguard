@@ -359,14 +359,23 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
 
     # --- webhook inbox administration -------------------------------------------------
 
+    def scoped_webhook_events(session):
+        # A signed receipt with no tenant may belong to a different application.
+        # Only a platform operator can reconcile unassigned Resend events.
+        user = current_user_fn()
+        tenant = getattr(user, "tenant_id", None)
+        own = CommunicationWebhookEvent.tenant_id == tenant if tenant else False
+        unassigned = CommunicationWebhookEvent.tenant_id.is_(None)
+        if not _operator_is_platform_admin(user):
+            unassigned &= CommunicationWebhookEvent.provider != "resend"
+        return session.query(CommunicationWebhookEvent).filter(or_(own, unassigned))
+
     @blueprint.get("/webhook-events")
     @require_auth_fn("read:communications")
     def webhook_events_route():
         session = session_factory()
         try:
-            query = session.query(CommunicationWebhookEvent).filter(
-                (CommunicationWebhookEvent.tenant_id == tenant_id()) | (CommunicationWebhookEvent.tenant_id.is_(None))
-            )
+            query = scoped_webhook_events(session)
             processing_status = request.args.get("processing_status")
             if processing_status:
                 query = query.filter(CommunicationWebhookEvent.processing_status == processing_status)
@@ -391,9 +400,7 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
     def webhook_replay_route(event_id: str):
         session = session_factory()
         try:
-            event = session.query(CommunicationWebhookEvent).filter_by(id=event_id).filter(
-                (CommunicationWebhookEvent.tenant_id == tenant_id()) | (CommunicationWebhookEvent.tenant_id.is_(None))
-            ).one_or_none()
+            event = scoped_webhook_events(session).filter_by(id=event_id).with_for_update().one_or_none()
             if event is None:
                 return _error("webhook event not found", 404, "NOT_FOUND")
             result = replay_webhook_event(session, event_id)
@@ -410,9 +417,7 @@ def create_operations_blueprint(session_factory, require_auth_fn, current_user_f
     def webhook_ignore_route(event_id: str):
         session = session_factory()
         try:
-            event = session.query(CommunicationWebhookEvent).filter_by(id=event_id).filter(
-                (CommunicationWebhookEvent.tenant_id == tenant_id()) | (CommunicationWebhookEvent.tenant_id.is_(None))
-            ).one_or_none()
+            event = scoped_webhook_events(session).filter_by(id=event_id).with_for_update().one_or_none()
             if event is None:
                 return _error("webhook event not found", 404, "NOT_FOUND")
             result = ignore_webhook_event(session, event_id)

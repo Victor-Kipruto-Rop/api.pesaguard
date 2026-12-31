@@ -9,6 +9,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parseaddr
 from enum import Enum
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -440,6 +441,21 @@ def last_auth_delivery_errors() -> dict[str, dict[str, object] | None]:
 def sender_address(template_type: str | EmailEvent = "system") -> str:
     event_name = template_type.value if isinstance(template_type, EmailEvent) else str(template_type)
     sender_type = _EVENT_SENDER_TYPES.get(event_name) or _EVENT_SENDER_TYPES.get(event_name.lower()) or "support"
+    return _configured_sender(sender_type)
+
+
+def is_configured_resend_sender(value: object) -> bool:
+    """Only a hint for retaining an unmatched receipt, never proof of ownership."""
+    if not isinstance(value, str) or not value or len(value) > 512 or value.count("@") != 1:
+        return False
+    address = parseaddr(value)[1].casefold()
+    if not address or "@" not in address:
+        return False
+    senders = [os.getenv("RESEND_FROM_EMAIL", ""), *map(_configured_sender, DEFAULT_SENDERS)]
+    return any(address == parseaddr(sender)[1].casefold() for sender in senders)
+
+
+def _configured_sender(sender_type: str) -> str:
     primary_variable, legacy_variable, default = DEFAULT_SENDERS[sender_type]
     primary = os.getenv(primary_variable, "").strip()
     legacy = os.getenv(legacy_variable, "").strip()

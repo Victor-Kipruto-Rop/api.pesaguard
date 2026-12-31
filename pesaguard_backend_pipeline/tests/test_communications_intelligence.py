@@ -1361,3 +1361,35 @@ def test_unmatched_resend_webhook_can_be_replayed_after_notification_is_persiste
     assert notification.status == "delivered"
     assert event.processing_status == "processed"
     db.close()
+
+
+def test_resend_publication_waits_for_commit_and_does_not_survive_rollback(monkeypatch):
+    from pesaguard_backend_pipeline.communications import webhooks
+
+    published = []
+    monkeypatch.setattr(webhooks, "_publish_status_event", lambda *args: published.append(args[2]))
+    db = session()
+    db.add(CommunicationNotification(
+        id="receipt", tenant_id="tenant-a", channel="email", recipient="example@example.org",
+        message="Report", priority="normal", status="accepted", idempotency_key="test-commit",
+        provider="resend", provider_message_id="re_local", metadata_json={},
+    ))
+    db.commit()
+
+    def receive():
+        webhooks.process_resend_delivery_event(
+            db, provider_event_id="msg_commit", event_type="email.delivered",
+            payload={"type": "email.delivered", "data": {"email_id": "re_local"}}, raw_body=b"fixture",
+        )
+
+    receive()
+    assert published == []
+    db.rollback()
+    db.commit()
+    assert published == []
+    receive()
+    db.commit()
+    receive()
+    db.commit()
+    assert published == ["re_local"]
+    db.close()

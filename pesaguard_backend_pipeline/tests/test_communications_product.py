@@ -585,3 +585,32 @@ def test_communications_export_is_tenant_scoped_bounded_and_audited(monkeypatch)
     monkeypatch.setattr(product_routes, "MAX_COMMUNICATION_EXPORT_ROWS", 1)
     limited = client.get("/api/v1/communications/export")
     assert limited.status_code == 413
+
+
+def test_only_platform_operators_can_reconcile_unassigned_resend_events():
+    from flask import Flask
+    from pesaguard_backend_pipeline.communications.models import CommunicationWebhookEvent
+    from pesaguard_backend_pipeline.communications.webhooks import process_resend_delivery_event
+
+    db = session()
+    factory = sessionmaker(bind=db.get_bind())
+    pending = process_resend_delivery_event(
+        db, provider_event_id="msg_unassigned", event_type="email.delivered",
+        payload={"type": "email.delivered", "data": {"email_id": "late"}}, raw_body=b"fixture",
+    )
+    db.commit()
+    app = Flask(__name__)
+    user = SimpleNamespace(tenant_id="tenant-a", roles=["admin"])
+    app.register_blueprint(create_operations_blueprint(factory, lambda _: lambda fn: fn, lambda: user))
+    client = app.test_client()
+    inbox = "/api/v1/communications/webhook-events"
+    path = f"{inbox}/{pending['event_id']}"
+    assert client.get(inbox).get_json() == []
+    assert client.post(path + "/replay").status_code == 404
+    assert client.post(path + "/ignore").status_code == 404
+    user.roles = ["super-admin"]
+    assert client.get(inbox).get_json()[0]["id"] == pending["event_id"]
+    assert client.post(path + "/ignore").status_code == 200
+    assert client.post(path + "/replay").status_code == 400
+    assert db.get(CommunicationWebhookEvent, pending["event_id"]).processing_status == "ignored"
+    db.close()
